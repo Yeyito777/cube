@@ -1,0 +1,112 @@
+# cube brief: Minecraft blocks that look vanilla, made without running the game
+
+Read this before any Minecraft modelling or texturing done with cube. It is the standing
+brief: the quality bar, the workflow and the lessons that made it work. A task only needs
+to say what to build; everything here applies unless the task says otherwise.
+`cube -h` is the command reference, `cube style` the texture rules with vanilla's numbers.
+
+## The bar
+
+Your blocks must look like they belong in vanilla Minecraft. Put next to vanilla blocks,
+nobody should be able to tell they are modded from their art style: the same pixel scale
+on every face, the same kind of palette, shading and texture style as vanilla. They must
+still read clearly as what they depict. They are judged in a real world, next to vanilla
+blocks, in daylight and in their intended lighting.
+
+Do not launch the game (client, server or headless). It is too heavy; cube's scenes,
+lighting, renders and lint replace it. Compiling a mod is fine.
+
+## Setup
+
+```
+export CUBE_SOCKET=/tmp/cube-$NAME.sock            # your own socket
+cube serve --headless --project DIR                  # run it in the background
+```
+
+DIR is the resource root you are editing: a mod's `src/main/resources` or a resource
+pack. Everything you write lands there in Minecraft's own formats. Vanilla assets come
+from `cube assets fetch` (once per machine). Look at renders with your image viewer
+(the Read tool); `cube render PATH W H` writes the current view.
+
+## Workflow
+
+1. **Pick vanilla references first.** For each new block choose 1-3 vanilla blocks of a
+   similar material (wallpaper: smooth sandstone, birch planks; concrete: stone,
+   andesite, tuff; rusty metal: iron block, copper). Run `cube texture stats` on them and
+   look at them big (`cube texture view ID PATH --scale 16`). Borrow their palette
+   structure: how many shades, how far apart, how they cluster.
+2. **Make textures with a script** (Python + PIL/numpy is fine) so you can regenerate.
+   16x16 per block face, a small hand-picked palette (3-6 shades of one hue + 1-2
+   accents), shapes built from whole pixels. Let the pattern carry the look, not noise:
+   the best results used a palette range as narrow as sandstone's, with a faint 1 px
+   pattern doing the work.
+3. **Write models and blockstates** as JSON in the project (by script or `cube model
+   set`). Every face's uv span equals its size in model units (16 px per block). Small
+   parts use their own small region of a 16x16 sheet. Look at each model and every
+   blockstate configuration (`cube show block NAME PROP=VALUE ...`), from several angles.
+4. **Lint:** `cube lint project`. Target: 0 faces off 16 px/block and no texture flagged
+   off-style. A remaining flag is fine only when it is deliberate and you can say why
+   (a lens lattice, a 2-colour needle).
+5. **Look at it the way a player will.** Build a scene (`cube scene load -`) with your
+   blocks next to their vanilla references, `light on`, camera at eye height (about 1.6
+   blocks above the floor, fov 70), 3-8 blocks away. Make three kinds of view:
+   - a daylight line-up: your blocks beside the vanilla references, side by side;
+   - the intended setting (a room, a corridor) in its own lighting;
+   - close-ups of every interesting joint or detail.
+   Read every render critically: what gives it away as modded? Fix, re-render.
+6. **Keep a short log** of each check pass and what it caught. It tells the next person
+   what was tried.
+
+Ten passes is normal. The first passes always catch the same things: noise that reads as
+gravel or TV static, a detail repeated on every block, faces too dark, wrong pixel size.
+
+## Lessons (each cost someone an iteration)
+
+- **Repetition gives it away.** A feature that appears on every block turns a wall into
+  a grid. Use weighted random variants in the blockstate (several textures, or random
+  `y` rotation for floors), keep stains and damage rare (1 block in 5-15), and put
+  per-run details on a schedule: a pipe gets a flange at joints, bends and every ~4
+  blocks, not on every block (that looks like a ladder). Judge tiling with a filled
+  wall or floor in a scene: scenes mix weighted variants by position like the game does
+  (a single `show block` shows only the first).
+- **Wet and shiny is a few pixels.** Glints, drips and water highlights must be sparse
+  and small, or they read as white specks. Darken a soaked surface; don't spray it with
+  highlights.
+- **Glowing parts:** put `"light_emission": 15` on the glowing elements, and on faces that
+  point down add `"shade_direction_override": "up"`. 26.x ignores the old `"shade":
+  false`, and down faces otherwise render at 50%. The light the block casts is the
+  block's luminance in code; model emission only brightens its faces. In a cube scene,
+  give the placement `--light N` to see its light.
+- **Transparency:** 26.x picks the render layer from the texture's alpha (only 0/255 =
+  cutout, partial alpha = translucent); no render type field is needed. Keep translucent
+  parts light, or they turn the thing behind them grey.
+- **Animations that should feel irregular** (flicker, buzz, drips) need an explicit
+  `frames` list with uneven `time`s, plus 2-3 variants with different schedules picked
+  per position, so neighbours never sync. A uniform blink looks fake. Check frames with
+  `cube render --tick T` at several ticks.
+- **Do not bake lighting** into textures beyond 1 px bevels and small dents. The game
+  shades faces (top 1.0, N/S 0.8, E/W 0.6, bottom 0.5) and adds smooth light and AO.
+- **Small rotated details** (valve spokes, gauge needles) are fine at any angle in 26.x;
+  give them their own uv region at 16 px/block like everything else.
+
+## What cube does not do, and what to use instead
+
+- **Block logic** (connections, shapes chosen in code): cube shows blockstates, it does
+  not run code. Mirror the rule in your scene script to place connected pieces, and test
+  the real Java against the game's own classes in a unit test: bootstrap Minecraft, parse
+  every blockstate with `BlockStateModelDispatcher.CODEC` and every model with
+  `CuboidModel.fromStream`, check every state has a model and every multipart condition
+  can match, and run the connection code on a tiny fake world (a `BlockGetter` over a
+  map). Registering test blocks needs the frozen block registry unlocked by reflection.
+  This is the closest thing to loading the game, and it catches what renders cannot.
+- **Particles, sounds, inventory icons, the exact random-variant choice**: not shown.
+  Say so in your report rather than guessing.
+
+## Handing over
+
+- `cube scene commands` turns your scene into `/setblock ~X ~Y ~Z ...` lines for the real
+  world, so the in-game build is the same thing you checked. Leave out properties the
+  game computes itself with `--drop` (e.g. `--drop north,south,east,west,up,down` for
+  connections); it recomputes them on placement.
+- Report what you made (files), the lint summary, the render paths you judged by, what
+  you could not check without the game, and which cube features helped or were missing.
