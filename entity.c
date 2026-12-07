@@ -419,13 +419,23 @@ static void ent_emit(const EModel *m, const EPlace *pl, int ent, double tick) {
         if (g) ent_cube_quads(&mx[m->c[i].part], m, &m->c[i], g, EK_GLOW, ent);
     }
     free(mx);
-    if (m->shadow > 0) {
-        float r = m->shadow * (m->scale > 0 ? m->scale : 1), y = pl->y + 0.002f;
+    float sh_a = 0.5f, ground = pl->y;
+    if (show.kind == SHOW_SCENE) { /* the game draws the shadow on the blocks below, fading with height; none in mid-air */
+        int cx = (int)floorf(pl->x + 0.5f), cz = (int)floorf(pl->z + 0.5f), top = (int)floorf(pl->y - 0.01f + 0.5f), found = 0;
+        for (int by = top; by >= top - 1 && !found; by--) {
+            int pi = hget(pkey(cx, by, cz));
+            if (pi >= 0 && places[pi].opaque) { found = 1; ground = by + 0.5f; }
+        }
+        float dy = pl->y - ground;
+        sh_a = found ? 0.5f * (1 - dy) : 0;
+    }
+    if (m->shadow > 0 && sh_a > 0.01f) {
+        float r = m->shadow * (m->scale > 0 ? m->scale : 1), y = ground + 0.002f;
         V3 p[4] = {v3(pl->x - r, y, pl->z - r), v3(pl->x - r, y, pl->z + r), v3(pl->x + r, y, pl->z + r), v3(pl->x + r, y, pl->z - r)};
         float uv[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
         push_quad_ccw(p, (const float(*)[2])uv, tex_get("minecraft:misc/shadow"), 1);
         Quad *q = &quads[nquad - 1];
-        q->ent = ent + 1; q->ekind = EK_SHADOW; q->shaded = 0; q->alpha = 0.5f;
+        q->ent = ent + 1; q->ekind = EK_SHADOW; q->shaded = 0; q->alpha = sh_a; q->shade = sh_a; /* shade carries the base alpha */
     }
 }
 
@@ -499,7 +509,7 @@ static void ent_light(void) {
             b = light_curve((float)cell_light(cx, cy, cz));
         }
         if (q->ekind == EK_GLOW) b = 1;
-        if (q->ekind == EK_SHADOW) { q->alpha = 0.5f * b; b = 1; }
+        if (q->ekind == EK_SHADOW) { q->alpha = q->shade * b; b = 1; }
         for (int k = 0; k < 4; k++) q->light[k] = b;
     }
 }
@@ -1188,7 +1198,7 @@ static int eplace_opts(Reply *r, char **a, int *n, EPlace *pl) {
 }
 
 static void eplace_line(Str *o, const EPlace *e) {
-    sappend(o, "entity %g %g %g %s", e->x, e->y, e->z, e->id);
+    sappend(o, "entity %g %g %g %s", e->x, e->y + 0.5f, e->z, e->id); /* the cell, as typed */
     if (e->yaw) sappend(o, " --yaw %g", e->yaw);
     if (e->anims[0]) sappend(o, " --anim %s", e->anims);
     if (e->toff) sappend(o, " --time %g", e->toff);
@@ -1384,7 +1394,7 @@ static int show_entity(Reply *r, char **a, int n) {
 static void render_entity(Reply *r, char **a, int n) {
     char *an = take_opt(a, &n, "--anim"), *tm = take_opt(a, &n, "--time"), *vs = take_opt(a, &n, "--views"), *cs = take_opt(a, &n, "--cell");
     int lit = take_flag(a, &n, "--lit");
-    if (n != 4 || a[2][0] != '/') ERR("usage: render entity PATH ID[,ID...] [--anim A,B] [--time S] [--views scale,front,three,side,back,top,below] [--cell PX] [--lit]");
+    if (n != 4 || a[2][0] != '/') ERR("usage: render entity PATH ID[@ANIM[+ANIM]][,ID...] [--anim A,B] [--time S] [--views scale,front,three,side,back,top,below] [--cell PX] [--lit]");
     int cell = 380;
     if (cs && (parse_i(cs, &cell) || cell < 96 || cell > 2048)) ERR("--cell PX (96..2048)");
     float toff = 0;
@@ -1402,14 +1412,16 @@ static void render_entity(Reply *r, char **a, int n) {
             if (nv < 8) vl[nv++] = f;
         }
     }
-    char ids[16][300];
+    char ids[16][300], ianim[16][128];
     int ni = 0;
     {
         char b[4096];
         snprintf(b, sizeof b, "%s", a[3]);
         for (char *t = strtok(b, ","); t && ni < 16; t = strtok(NULL, ",")) {
             RId rid;
-            char p[PATH_MAX];
+            char p[PATH_MAX], *at = strchr(t, '@');
+            ianim[ni][0] = 0;
+            if (at) { *at = 0; snprintf(ianim[ni], sizeof ianim[0], "%s", at + 1); for (char *c = ianim[ni]; *c; c++) if (*c == '+') *c = ','; }
             if (rid_parse(t, &rid, NULL) || !res_find("cube/entity", &rid, ".json", p, sizeof p, NULL)) ERR("entity %s not found", t);
             rid_str(&rid, ids[ni++], sizeof ids[0]);
         }
@@ -1430,7 +1442,8 @@ static void render_entity(Reply *r, char **a, int n) {
         for (int v = 0; v < nv; v++) {
             memset(&eshow, 0, sizeof eshow);
             snprintf(eshow.id, sizeof eshow.id, "%s", ids[e]);
-            if (an) snprintf(eshow.anims, sizeof eshow.anims, "%s", an);
+            if (ianim[e][0]) snprintf(eshow.anims, sizeof eshow.anims, "%s", ianim[e]);
+            else if (an) snprintf(eshow.anims, sizeof eshow.anims, "%s", an);
             eshow.toff = toff;
             eshow.y = -0.5f;
             eshow_player = !strcmp(VIEWS[vl[v]].name, "scale");
@@ -1473,7 +1486,8 @@ static void render_entity(Reply *r, char **a, int n) {
 
 /* ------------------------------------------------------------ check */
 
-static void check_entities(Chk *c) {
+static int check_entities(Chk *c) {
+    int count = 0;
     char ad[PATH_MAX];
     snprintf(ad, sizeof ad, "%s/assets", S.project);
     DIR *d = opendir(ad);
@@ -1489,6 +1503,7 @@ static void check_entities(Chk *c) {
             snprintf(id, sizeof id, "%s:%s", de->d_name, l.v[i]);
             snprintf(file, sizeof file, "assets/%s/cube/entity/%s.json", de->d_name, l.v[i]);
             c->files++;
+            count++;
             EModel m;
             if (ent_load(id, &m, NULL)) { ck(c, 2, file, "%s", m.err); emodel_free(&m); continue; }
             for (char *s = m.warn.buf, *e; s && *s; s = e) {
@@ -1547,6 +1562,7 @@ static void check_entities(Chk *c) {
         list_free(&l);
     }
     if (d) closedir(d);
+    return count;
 }
 
 static void scene_entities_list(Str *o) { for (int i = 0; i < neplaces; i++) eplace_line(o, &eplaces[i]); }

@@ -6238,7 +6238,7 @@ static void cmd_check(Reply *r, char **a, int n) {
         }
         list_free(&l);
     }
-    if (!vanilla) check_entities(&c);
+    int nents = vanilla ? 0 : check_entities(&c);
     /* unused files (project only): textures no model names, models nothing bakes or inherits */
     if (!vanilla) {
         for (int i = 0; i < models.n; i++) {
@@ -6281,8 +6281,8 @@ static void cmd_check(Reply *r, char **a, int n) {
     }
     r->has_data = 1;
     sappend(&r->data, "%s", c.out.buf);
-    sappend(&r->line, "ok %s: %d files, %d error%s, %d warning%s, %d note%s", vanilla ? "vanilla" : "project", c.files, c.err, c.err == 1 ? "" : "s",
-            c.warn, c.warn == 1 ? "" : "s", c.info, c.info == 1 ? "" : "s");
+    sappend(&r->line, "ok %s: %d files (%d entit%s), %d error%s, %d warning%s, %d note%s", vanilla ? "vanilla" : "project", c.files, nents, nents == 1 ? "y" : "ies",
+            c.err, c.err == 1 ? "" : "s", c.warn, c.warn == 1 ? "" : "s", c.info, c.info == 1 ? "" : "s");
     sfree(&c.out);
     list_free(&baked); list_free(&texrefs); list_free(&projtex); list_free(&models); list_free(&nss);
     if (rebuilt) { show = saved_show; scene_rebuild(); S.dirty = 1; }
@@ -7429,7 +7429,7 @@ static void usage(FILE *f) {
         "  entity map ID PATH                the sheet enlarged with every face outlined and named\n"
         "  entity paint ID PART[/CUBE][:FACES] COLOR [COLOR2] [--noise F] [--edge COLOR] [--seed N]\n"
         "      fill faces (PART * = all; FACES top+front, sides, ...); COLOR2 speckles a share F\n"
-        "  render entity PATH ID[,ID...] [--anim A,B] [--time S] [--views scale,front,three,side,back,\n"
+        "  render entity PATH ID[@ANIM[+ANIM]][,ID...] [--anim A,B] [--time S] [--views scale,front,three,side,back,\n"
         "         top,below] [--cell PX] [--lit]   a turnaround sheet, a row per entity; scale = beside\n"
         "      the player with the 1-block grid; the reply gives the size in blocks\n"
         "  entity export ID --package PKG --dir JAVA_SRC [--class NAME]   the Java model (LayerDefinition,\n"
