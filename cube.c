@@ -7170,12 +7170,37 @@ static int fetch_json(const char *url, const char *tmp, J **out) {
 /* vanilla entity models live in code: run EntityDump (compiled in) on the client jar with java */
 static int entity_dump(const char *ver, const char *jar, const char *out, const char *tmp) {
     const char *home = getenv("HOME");
-    char *jv[] = {"java", "-version", NULL};
-    int devnull = open("/dev/null", O_WRONLY), se = dup(2);
-    dup2(devnull, 2);
-    int nojava = run(jv) != 0;
-    dup2(se, 2); close(se); close(devnull);
-    if (nojava) { fprintf(stderr, "cube: no java on PATH: vanilla entity models skipped (entities need Java 21+)\n"); return 1; }
+    /* a java that runs: $CUBE_JAVA, $JAVA_HOME, PATH, then the launchers' bundled runtimes (newest name first) */
+    List cand = {0};
+    char b[PATH_MAX];
+    if (getenv("CUBE_JAVA")) list_add(&cand, getenv("CUBE_JAVA"));
+    if (getenv("JAVA_HOME")) { snprintf(b, sizeof b, "%s/bin/java", getenv("JAVA_HOME")); list_add(&cand, b); }
+    list_add(&cand, "java");
+    const char *rts[] = {"%s/Library/Application Support/PrismLauncher/java", "%s/.local/share/PrismLauncher/java",
+                         "%s/Library/Application Support/minecraft/runtime", "%s/.minecraft/runtime"};
+    for (size_t k = 0; k < sizeof rts / sizeof *rts; k++) {
+        char base[PATH_MAX];
+        snprintf(base, sizeof base, rts[k], home);
+        List found = {0};
+        walk(base, "", "", &found);
+        qsort(found.v, (size_t)found.n, sizeof(char *), strp_cmp);
+        for (int i = found.n - 1; i >= 0; i--) {
+            size_t l = strlen(found.v[i]);
+            if (l >= 9 && !strcmp(found.v[i] + l - 9, "/bin/java")) { snprintf(b, sizeof b, "%s/%s", base, found.v[i]); list_add(&cand, b); }
+        }
+        list_free(&found);
+    }
+    char java[PATH_MAX] = "";
+    for (int i = 0; i < cand.n && !java[0]; i++) {
+        char *jv[] = {cand.v[i], "-version", NULL};
+        int devnull = open("/dev/null", O_WRONLY), se = dup(2), so = dup(1);
+        dup2(devnull, 2); dup2(devnull, 1);
+        int ok = run(jv) == 0;
+        dup2(se, 2); dup2(so, 1); close(se); close(so); close(devnull);
+        if (ok) snprintf(java, sizeof java, "%s", cand.v[i]);
+    }
+    list_free(&cand);
+    if (!java[0]) { fprintf(stderr, "cube: no working java (PATH, $JAVA_HOME, $CUBE_JAVA, Prism runtimes): vanilla entity models skipped\n"); return 1; }
     char vj[PATH_MAX], dir[PATH_MAX], src[PATH_MAX], ents[PATH_MAX], texs_[PATH_MAX];
     snprintf(vj, sizeof vj, "%s/.gradle/caches/fabric-loom/%s/mojang_minecraft_info.json", home, ver);
     if (access(vj, R_OK)) {
@@ -7200,7 +7225,7 @@ static int entity_dump(const char *ver, const char *jar, const char *out, const 
     snprintf(texs_, sizeof texs_, "%s/assets/minecraft/textures", out);
     if (mkdirs_for(src) || write_file(src, ENTITYDUMP_JAVA, strlen(ENTITYDUMP_JAVA))) { fprintf(stderr, "cube: cannot write %s\n", src); return 1; }
     fprintf(stderr, "cube: dumping vanilla entity models with java\n");
-    char *cv[] = {"java", src, (char *)jar, vj, ents, texs_, NULL};
+    char *cv[] = {java, src, (char *)jar, vj, ents, texs_, NULL};
     char cwd[PATH_MAX];
     int back = getcwd(cwd, sizeof cwd) != NULL;
     if (chdir(dir)) back = 0; /* the game's logging writes logs/ into the working directory */
