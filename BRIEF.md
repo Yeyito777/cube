@@ -42,11 +42,17 @@ from `cube assets fetch` (once per machine). Look at renders with your image vie
    pattern doing the work.
 3. **Write models and blockstates** as JSON in the project (by script or `cube model
    set`). Every face's uv span equals its size in model units (16 px per block). Small
-   parts use their own small region of a 16x16 sheet. Look at each model and every
-   blockstate configuration (`cube show block NAME PROP=VALUE ...`), from several angles.
-4. **Lint:** `cube lint project`. Target: 0 faces off 16 px/block and no texture flagged
-   off-style. A remaining flag is fine only when it is deliberate and you can say why
-   (a lens lattice, a 2-colour needle).
+   parts use their own small region of a 16x16 sheet. Look at each model from several
+   angles, and at every blockstate configuration in one sheet: `cube render states PATH
+   NAME` (fix some properties or `--vary` a few when there are hundreds). Look at
+   below-facing details from below (`--angle 30,-35`).
+4. **Check and lint.** `cube check`: the strict pass over every file the way the game
+   reads it (missing models and textures, undefined `#slots`, states without a variant,
+   ignored keys, bad animation frames, missing items/lang entries). Target: 0 errors,
+   and every warning fixed or explained (a block with no item needs no items/ file).
+   `cube lint project`: 0 faces off 16 px/block and no texture flagged
+   off-style. A remaining lint flag is fine only when it is deliberate and you can say
+   why (a lens lattice, a 2-colour needle).
 5. **Look at it the way a player will.** Build a scene (`cube scene load -`) with your
    blocks next to their vanilla references, `light on`, camera at eye height (about 1.6
    blocks above the floor, fov 70), 3-8 blocks away. Make three kinds of view:
@@ -82,8 +88,10 @@ gravel or TV static, a detail repeated on every block, faces too dark, wrong pix
   parts light, or they turn the thing behind them grey.
 - **Animations that should feel irregular** (flicker, buzz, drips) need an explicit
   `frames` list with uneven `time`s, plus 2-3 variants with different schedules picked
-  per position, so neighbours never sync. A uniform blink looks fake. Check frames with
-  `cube render --tick T` at several ticks.
+  per position, so neighbours never sync. A uniform blink looks fake. `cube texture
+  timeline ID PATH` graphs brightness over time and says whether it reads as a regular
+  blink or a flicker; `cube render ticks` and `cube render gif` show the block itself
+  animating.
 - **Do not bake lighting** into textures beyond 1 px bevels and small dents. The game
   shades faces (top 1.0, N/S 0.8, E/W 0.6, bottom 0.5) and adds smooth light and AO.
 - **Small rotated details** (valve spokes, gauge needles) are fine at any angle in 26.x;
@@ -91,14 +99,13 @@ gravel or TV static, a detail repeated on every block, faces too dark, wrong pix
 
 ## What cube does not do, and what to use instead
 
-- **Block logic** (connections, shapes chosen in code): cube shows blockstates, it does
-  not run code. Mirror the rule in your scene script to place connected pieces, and test
-  the real Java against the game's own classes in a unit test: bootstrap Minecraft, parse
-  every blockstate with `BlockStateModelDispatcher.CODEC` and every model with
-  `CuboidModel.fromStream`, check every state has a model and every multipart condition
-  can match, and run the connection code on a tiny fake world (a `BlockGetter` over a
+- **Block logic** (connections, shapes chosen in code): cube shows blockstates and
+  `cube check` validates the files, but neither runs code. Mirror the rule in your scene
+  script to place connected pieces, and test the Java in a unit test: bootstrap
+  Minecraft and run the connection code on a tiny fake world (a `BlockGetter` over a
   map). Registering test blocks needs the frozen block registry unlocked by reflection.
-  This is the closest thing to loading the game, and it catches what renders cannot.
+  The test also knows the block's real property values, which `cube check` can only
+  infer from the blockstate file.
 - **Particles, sounds, inventory icons, the exact random-variant choice**: not shown.
   Say so in your report rather than guessing.
 
@@ -108,5 +115,5 @@ gravel or TV static, a detail repeated on every block, faces too dark, wrong pix
   world, so the in-game build is the same thing you checked. Leave out properties the
   game computes itself with `--drop` (e.g. `--drop north,south,east,west,up,down` for
   connections); it recomputes them on placement.
-- Report what you made (files), the lint summary, the render paths you judged by, what
+- Report what you made (files), the check and lint summaries, the render paths you judged by, what
   you could not check without the game, and which cube features helped or were missing.

@@ -32,6 +32,7 @@
 
 #include "util.h"
 #include "brief.h"
+#include "font.h"
 
 #ifndef CUBE_NO_SDL
 #include <SDL.h>
@@ -600,6 +601,14 @@ static const char *resolve_ref(const J *map, const char *ref) {
     return NULL;
 }
 
+/* a face's "texture" names a slot of the model's textures, with or without '#'
+   (TextureSlots.getMaterial); it is never a texture id itself */
+static const char *face_ref(const J *map, const char *ref) {
+    if (!ref || !*ref) return NULL;
+    if (ref[0] == '#') ref++;
+    return resolve_ref(map, jstr(jget(map, ref)));
+}
+
 static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void note(const char *fmt, ...) {
     char b[600];
@@ -726,7 +735,7 @@ static void build_model(const char *id, float vx, float vy) {
             if (ju && ju->n == 4) for (int k = 0; k < 4; k++) uv[k] = (float)jnum(jat(ju, k), 0);
             else default_uv((Dir)d, f, t, uv);
             const char *ref = jstr(jget(fc, "texture"));
-            const char *tid = resolve_ref(m.textures, ref);
+            const char *tid = face_ref(m.textures, ref);
             Tex *tex;
             if (!tid) { note("%s: texture %s is not defined", id, ref ? ref : "(none)"); tex = &missing_tex; }
             else {
@@ -1459,6 +1468,12 @@ static void walk(const char *dir, const char *rel, const char *ext, List *out) {
         }
     }
     closedir(d);
+}
+
+static int cmp_strp(const void *x, const void *y) { return strcmp(*(char *const *)x, *(char *const *)y); }
+static void walk_sorted(const char *dir, const char *ext, List *out) {
+    walk(dir, "", ext, out);
+    if (out->n > 1) qsort(out->v, (size_t)out->n, sizeof out->v[0], cmp_strp);
 }
 
 /* every "ns:path" of a resource kind across project + vanilla; marks project ones */
@@ -2778,7 +2793,7 @@ static void vanilla_baseline(void) {
     char dir[PATH_MAX];
     snprintf(dir, sizeof dir, "%s/assets/minecraft/textures/block", S.vanilla);
     List l = {0};
-    walk(dir, "", ".png", &l);
+    walk_sorted(dir, ".png", &l);
     VB.name = calloc((size_t)l.n + 1, sizeof(char *));
     VB.st = calloc((size_t)l.n + 1, sizeof(Style));
     for (int i = 0; i < l.n; i++) {
@@ -3250,6 +3265,1169 @@ static void cmd_texture_v3(Reply *r, char **a, int n) {
     ERR("unknown texture command: %s", sub);
 }
 
+/* ------------------------------------------------------------ text, sheets */
+
+static void draw_text(uint32_t *px, int w, int h, int x, int y, const char *s, uint32_t col) {
+    for (; *s; s++, x += FONT_W) {
+        int c = (unsigned char)*s;
+        if (c < 32 || c > 126) c = '?';
+        for (int yy = 0; yy < FONT_H; yy++)
+            for (int xx = 0; xx < FONT_W; xx++)
+                if (FONT[c - 32][yy] >> (FONT_W - 1 - xx) & 1) {
+                    int X = x + xx, Y = y + yy;
+                    if (X >= 0 && Y >= 0 && X < w && Y < h) px[(size_t)Y * w + X] = 0xff000000u | col;
+                }
+    }
+}
+
+/* text clipped to max chars per line, up to 2 lines (breaks after ',' or ' ') */
+static void draw_label(uint32_t *px, int w, int h, int x, int y, int maxw, const char *s, uint32_t col) {
+    int per = maxw / FONT_W;
+    if (per < 1) return;
+    char line[256];
+    for (int ln = 0; ln < 2 && *s; ln++) {
+        int n = (int)strlen(s);
+        if (n > per) {
+            n = per;
+            for (int k = per; k > per / 2; k--) if (s[k - 1] == ',' || s[k - 1] == ' ') { n = k; break; }
+        }
+        if (n > 255) n = 255;
+        memcpy(line, s, (size_t)n);
+        line[n] = 0;
+        if (ln == 1 && (int)strlen(s) > n && n >= 2) { line[n - 1] = '.'; line[n - 2] = '.'; }
+        draw_text(px, w, h, x, y + ln * (FONT_H + 1), line, col);
+        s += n;
+    }
+}
+
+typedef struct { int w, h; uint32_t *px; } Sheet;
+static int sheet_new(Sheet *s, int w, int h) {
+    s->w = w; s->h = h;
+    s->px = malloc(sizeof(uint32_t) * (size_t)w * h);
+    if (!s->px) return -1;
+    for (size_t i = 0, n = (size_t)w * h; i < n; i++) s->px[i] = 0xff1c1c1cu;
+    return 0;
+}
+static void sheet_blit(Sheet *s, const uint32_t *src, int sw, int sh, int x, int y) {
+    for (int yy = 0; yy < sh; yy++) {
+        if (y + yy < 0 || y + yy >= s->h) continue;
+        for (int xx = 0; xx < sw; xx++)
+            if (x + xx >= 0 && x + xx < s->w) s->px[(size_t)(y + yy) * s->w + x + xx] = src[(size_t)yy * sw + xx];
+    }
+}
+
+/* ----------------------------------------------------- blockstate states */
+
+typedef struct { char k[64]; char v[32][64]; int nv; } PDom;
+
+static void pdom_add(PDom *d, int *nd, const char *k, const char *v) {
+    int i;
+    for (i = 0; i < *nd && strcmp(d[i].k, k); i++) {}
+    if (i == *nd) {
+        if (*nd == 32) return;
+        memset(&d[i], 0, sizeof d[i]);
+        snprintf(d[i].k, sizeof d[i].k, "%s", k);
+        (*nd)++;
+    }
+    for (int j = 0; j < d[i].nv; j++) if (!strcmp(d[i].v[j], v)) return;
+    if (d[i].nv < 32) snprintf(d[i].v[d[i].nv++], 64, "%s", v);
+}
+
+static void collect_when(const J *w, PDom *d, int *nd) {
+    if (!w || w->t != J_OBJ) return;
+    J *or = jget(w, "OR"), *and = jget(w, "AND");
+    if (or || and) {
+        J *l = or ? or : and;
+        for (int i = 0; l->t == J_ARR && i < l->n; i++) collect_when(l->items[i], d, nd);
+        return;
+    }
+    for (int i = 0; i < w->n; i++) {
+        char want[256];
+        const J *v = w->items[i];
+        if (v->t == J_STR) snprintf(want, sizeof want, "%s", v->str);
+        else if (v->t == J_BOOL) snprintf(want, sizeof want, "%s", v->num ? "true" : "false");
+        else snprintf(want, sizeof want, "%g", v->num);
+        for (char *s = strtok(want, "|"); s; s = strtok(NULL, "|")) pdom_add(d, nd, w->keys[i], s);
+    }
+}
+
+/* value of k in a variant key "a=b,c=d": 1 equal, 0 different, -1 absent */
+static int key_has(const char *key, const char *k, const char *v) {
+    size_t kl = strlen(k);
+    for (const char *s = key; *s;) {
+        const char *e = strchr(s, ',');
+        size_t n = e ? (size_t)(e - s) : strlen(s);
+        if (n > kl && !strncmp(s, k, kl) && s[kl] == '=') return strlen(v) == n - kl - 1 && !strncmp(s + kl + 1, v, n - kl - 1);
+        s += n + (e ? 1 : 0);
+    }
+    return -1;
+}
+
+static void render_states(Reply *r, char **a, int n) {
+    /* render states PATH NAME [PROP=VALUE ...] [--vary P1,P2 | P=v1|v2,...] [--cell PX] [--cols N] [--angle YAW,ELEV] */
+    char *vary = take_opt(a, &n, "--vary"), *cell_s = take_opt(a, &n, "--cell"), *cols_s = take_opt(a, &n, "--cols"),
+         *ang_s = take_opt(a, &n, "--angle");
+    if (n < 4) ERR("usage: render states PATH NAME [PROP=VALUE ...] [--vary P1,P2|P=v1|v2] [--cell PX] [--cols N] [--angle YAW,ELEV]");
+    const char *path = a[2];
+    if (path[0] != '/') ERR("PATH must be absolute");
+    int cell = 192, cols = 0;
+    float yaw = 40, elev = 30;
+    if (cell_s && (parse_i(cell_s, &cell) || cell < 32 || cell > 1024)) ERR("--cell takes 32..1024");
+    if (cols_s && (parse_i(cols_s, &cols) || cols < 1 || cols > 64)) ERR("--cols takes 1..64");
+    if (ang_s && sscanf(ang_s, "%f,%f", &yaw, &elev) != 2) ERR("--angle takes YAW,ELEV");
+    RId rid;
+    char bpath[PATH_MAX], e[200], name[600];
+    if (rid_parse(a[3], &rid, NULL) || !res_find("blockstates", &rid, ".json", bpath, sizeof bpath, NULL)) ERR("blockstate %s not found", a[3]);
+    rid_str(&rid, name, sizeof name);
+    J *bs = json_load(bpath, e, sizeof e);
+    if (!bs) ERR("%s: %s", bpath, e);
+    Prop fixed[32];
+    int nfixed = 0;
+    for (int i = 4; i < n; i++)
+        for (char *t = strtok(a[i], ","); t; t = strtok(NULL, ",")) {
+            char *eq = strchr(t, '=');
+            if (!eq || nfixed == 32) { json_free(bs); ERR("properties look like facing=east"); }
+            *eq = 0;
+            snprintf(fixed[nfixed].k, 64, "%s", t);
+            snprintf(fixed[nfixed].v, 64, "%s", eq + 1);
+            nfixed++;
+        }
+    static PDom dom[32];
+    int nd = 0;
+    J *vars = jget(bs, "variants"), *mp = jget(bs, "multipart");
+    int is_var = vars && vars->t == J_OBJ;
+    if (is_var) {
+        for (int i = 0; i < vars->n; i++) {
+            char kb[512];
+            snprintf(kb, sizeof kb, "%s", vars->keys[i]);
+            for (char *pr = strtok(kb, ","); pr; pr = strtok(NULL, ",")) {
+                char *eq = strchr(pr, '=');
+                if (eq) { *eq = 0; pdom_add(dom, &nd, pr, eq + 1); }
+            }
+        }
+    } else if (mp && mp->t == J_ARR) {
+        for (int i = 0; i < mp->n; i++) collect_when(jget(mp->items[i], "when"), dom, &nd);
+        /* values a condition never names still exist: the other boolean, or "none" for side
+           connections; --vary P=v1|v2 overrides */
+        for (int i = 0; i < nd; i++) {
+            int has_t = 0, has_f = 0, has_none = 0;
+            for (int j = 0; j < dom[i].nv; j++) {
+                has_t |= !strcmp(dom[i].v[j], "true");
+                has_f |= !strcmp(dom[i].v[j], "false");
+                has_none |= !strcmp(dom[i].v[j], "none");
+            }
+            if (has_t && !has_f) pdom_add(dom, &nd, dom[i].k, "false");
+            else if (has_f && !has_t) pdom_add(dom, &nd, dom[i].k, "true");
+            else if (!has_t && !has_f && !has_none) {
+                static const char *sides[] = {"north", "south", "east", "west", "up", "down", NULL};
+                for (int k = 0; sides[k]; k++) if (!strcmp(dom[i].k, sides[k])) { pdom_add(dom, &nd, dom[i].k, "none"); break; }
+            }
+        }
+    }
+    /* which properties vary */
+    int vidx[32], nv = 0;
+    if (vary) {
+        char vb[2048];
+        snprintf(vb, sizeof vb, "%s", vary);
+        char *save = NULL;
+        for (char *t = strtok_r(vb, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+            char *eq = strchr(t, '=');
+            if (eq) *eq = 0;
+            int i;
+            for (i = 0; i < nd && strcmp(dom[i].k, t); i++) {}
+            int dup = 0;
+            for (int q = 0; q < nv; q++) dup |= vidx[q] == i && i < nd;
+            if (dup) continue;
+            if (nv == 32 || (i == nd && nd == 32)) { json_free(bs); ERR("too many properties in --vary"); }
+            if (i == nd) {
+                if (!eq) {
+                    sappend(&r->line, "err %s has no property %s; its blockstate names:", name, t);
+                    for (int q = 0; q < nd; q++) sappend(&r->line, " %s", dom[q].k);
+                    if (!nd) sappend(&r->line, " none");
+                    json_free(bs);
+                    return;
+                }
+                pdom_add(dom, &nd, t, "x");
+                dom[i].nv = 0;
+            }
+            if (eq) {
+                dom[i].nv = 0;
+                char *s2 = NULL;
+                for (char *v = strtok_r(eq + 1, "|", &s2); v; v = strtok_r(NULL, "|", &s2)) snprintf(dom[i].v[dom[i].nv++], 64, "%s", v);
+            }
+            vidx[nv++] = i;
+        }
+    } else
+        for (int i = 0; i < nd; i++) if (!prop_get(fixed, nfixed, dom[i].k)) vidx[nv++] = i;
+    /* enumerate */
+    typedef struct { Prop p[32]; int np; } Combo;
+    int cap = 512, nc = 0;
+    Combo *cs = malloc(sizeof(Combo) * cap);
+    int odo[32] = {0};
+    long long total = 1;
+    for (int i = 0; i < nv; i++) total *= dom[vidx[i]].nv ? dom[vidx[i]].nv : 1;
+    if (total > 256) {
+        sappend(&r->line, "err %s has %lld combinations of", name, total);
+        for (int i = 0; i < nv; i++) sappend(&r->line, " %s(%d)", dom[vidx[i]].k, dom[vidx[i]].nv);
+        sappend(&r->line, "; max 256: fix some (PROP=VALUE) or pick a few with --vary P1,P2");
+        free(cs);
+        json_free(bs);
+        return;
+    }
+    for (long long it = 0; it < total && nc < cap; it++) {
+        Combo c;
+        c.np = 0;
+        for (int i = 0; i < nfixed; i++) c.p[c.np++] = fixed[i];
+        for (int i = 0; i < nv; i++) {
+            if (!dom[vidx[i]].nv) continue;
+            snprintf(c.p[c.np].k, 64, "%s", dom[vidx[i]].k);
+            snprintf(c.p[c.np].v, 64, "%s", dom[vidx[i]].v[odo[i]]);
+            c.np++;
+        }
+        for (int i = nv - 1; i >= 0; i--) { if (++odo[i] < (dom[vidx[i]].nv ? dom[vidx[i]].nv : 1)) break; odo[i] = 0; }
+        if (is_var) { /* only combinations some variant key has */
+            int found = 0;
+            for (int k = 0; k < vars->n && !found; k++) {
+                int ok = 1;
+                for (int q = 0; q < c.np && ok; q++) if (key_has(vars->keys[k], c.p[q].k, c.p[q].v) == 0) ok = 0;
+                found = ok;
+            }
+            if (!found) continue;
+        }
+        cs[nc++] = c;
+    }
+    json_free(bs);
+    if (!nc) { free(cs); ERR("no states to show"); }
+    if (!cols) { cols = 1; while (cols * cols < nc) cols++; if (cols > 8) cols = 8; }
+    int rows = (nc + cols - 1) / cols, lab = 2 * (FONT_H + 1) + 6;
+    Sheet sh;
+    if (sheet_new(&sh, cols * cell, rows * (cell + lab))) { free(cs); ERR("out of memory"); }
+    Target t;
+    if (!target_alloc(&t, cell, cell)) { free(sh.px); free(cs); ERR("out of memory"); }
+    __typeof__(show) prev = show;
+    Camera pcam = S.cam;
+    r->has_data = 1;
+    int bad = 0;
+    for (int i = 0; i < nc; i++) {
+        show.kind = SHOW_BLOCK;
+        snprintf(show.id, sizeof show.id, "%s", name);
+        show.nprops = cs[i].np;
+        memcpy(show.props, cs[i].p, sizeof(Prop) * cs[i].np);
+        scene_rebuild();
+        cam_frame(yaw, elev);
+        render(&t, cur_tick());
+        int x = (i % cols) * cell, y = (i / cols) * (cell + lab);
+        sheet_blit(&sh, t.px, cell, cell, x, y);
+        Str lb = {0};
+        sputn(&lb, "", 0);
+        for (int q = nfixed; q < cs[i].np; q++) sappend(&lb, "%s%s", q > nfixed ? "," : "", cs[i].p[q].v);
+        char num[16];
+        snprintf(num, sizeof num, "%d", i + 1);
+        draw_text(sh.px, sh.w, sh.h, x + 3, y + 3, num, 0xffffff);
+        draw_label(sh.px, sh.w, sh.h, x + 3, y + cell + 3, cell - 6, lb.len ? lb.buf : "(default)", 0xd8d8d8);
+        sappend(&r->data, "%d\t", i + 1);
+        for (int q = 0; q < cs[i].np; q++) sappend(&r->data, "%s%s=%s", q ? "," : "", cs[i].p[q].k, cs[i].p[q].v);
+        if (!nquad) { sappend(&r->data, "\tdraws nothing"); bad++; }
+        if (scene_note.len) { sappend(&r->data, "\tnote: %s", scene_note.buf); if (strstr(scene_note.buf, "not found") || strstr(scene_note.buf, "no variant")) bad++; }
+        sappend(&r->data, "\n");
+        sfree(&lb);
+    }
+    show = prev;
+    S.cam = pcam;
+    scene_rebuild();
+    int rc = png_write(path, sh.px, sh.w, sh.h, 0);
+    target_free(&t);
+    free(sh.px);
+    if (rc) { free(cs); ERR("cannot write %s", path); }
+    sappend(&r->line, "ok %s: %d state%s (%dx%d), labels show", path, nc, nc == 1 ? "" : "s", sh.w, sh.h);
+    for (int i = 0; i < nv; i++) sappend(&r->line, "%s%s", i ? "," : " ", dom[vidx[i]].k);
+    if (!nv) sappend(&r->line, " nothing (no property varies)");
+    for (int i = 0; i < nfixed; i++) {
+        int q;
+        for (q = 0; q < nd && strcmp(dom[q].k, fixed[i].k); q++) {}
+        if (q == nd) sappend(&r->line, "; %s is not named by the blockstate, so it changes nothing", fixed[i].k);
+    }
+    if (bad) sappend(&r->line, "; %d draw nothing or have notes (see list)", bad);
+    free(cs);
+}
+
+/* ------------------------------------------------------ ticks, gif, timeline */
+
+static int tick_range(Reply *r, char **a, int *n, float *from, float *to, float *step) {
+    char *f = take_opt(a, n, "--from"), *t = take_opt(a, n, "--to"), *s = take_opt(a, n, "--step");
+    *from = 0; *to = 40; *step = 2;
+    if ((f && parse_f(f, from)) || (t && parse_f(t, to)) || (s && parse_f(s, step)) || *step <= 0 || *to < *from) {
+        sappend(&r->line, "err --from T --to T --step S (ticks, 20 per second)");
+        return -1;
+    }
+    return 0;
+}
+
+static void render_ticks(Reply *r, char **a, int n) {
+    float from, to, step;
+    if (tick_range(r, a, &n, &from, &to, &step)) return;
+    char *cell_s = take_opt(a, &n, "--cell"), *cols_s = take_opt(a, &n, "--cols");
+    int cw = 256, ch = 192, cols = 0;
+    if (cell_s && (sscanf(cell_s, "%dx%d", &cw, &ch) != 2 || cw < 32 || ch < 32 || cw > 2048 || ch > 2048)) ERR("--cell WxH");
+    if (cols_s && (parse_i(cols_s, &cols) || cols < 1)) ERR("--cols N");
+    if (n != 3 || a[2][0] != '/') ERR("usage: render ticks PATH [--from T --to T --step S] [--cell WxH] [--cols N]");
+    int nf = (int)floorf((to - from) / step + 1e-4f) + 1;
+    if (nf > 400) ERR("%d frames; max 400 (raise --step)", nf);
+    if (!cols) { cols = 1; while (cols * cols < nf) cols++; }
+    int rows = (nf + cols - 1) / cols, lab = FONT_H + 6;
+    Sheet sh;
+    if (sheet_new(&sh, cols * cw, rows * (ch + lab))) ERR("out of memory");
+    Target t;
+    if (!target_alloc(&t, cw, ch)) { free(sh.px); ERR("out of memory"); }
+    for (int i = 0; i < nf; i++) {
+        float tk = from + step * i;
+        render(&t, tk);
+        int x = (i % cols) * cw, y = (i / cols) * (ch + lab);
+        sheet_blit(&sh, t.px, cw, ch, x, y);
+        char lb[64];
+        snprintf(lb, sizeof lb, "t=%g (%.2fs)", tk, tk / 20.0f);
+        draw_text(sh.px, sh.w, sh.h, x + 3, y + ch + 3, lb, 0xd8d8d8);
+    }
+    int rc = png_write(a[2], sh.px, sh.w, sh.h, 0);
+    target_free(&t);
+    free(sh.px);
+    if (rc) ERR("cannot write %s", a[2]);
+    sappend(&r->line, "ok %s: %d frames, ticks %g..%g step %g", a[2], nf, from, to, step);
+}
+
+/* minimal GIF89a writer: one global palette, LZW */
+typedef struct { FILE *f; unsigned char buf[256]; int n; uint32_t acc; int nb; } GifOut;
+static void gif_flush(GifOut *g) { if (g->n) { fputc(g->n, g->f); fwrite(g->buf, 1, (size_t)g->n, g->f); g->n = 0; } }
+static void gif_code(GifOut *g, int code, int size) {
+    g->acc |= (uint32_t)code << g->nb;
+    g->nb += size;
+    while (g->nb >= 8) { g->buf[g->n++] = g->acc & 255; g->acc >>= 8; g->nb -= 8; if (g->n == 255) gif_flush(g); }
+}
+static void gif_lzw(FILE *f, const unsigned char *idx, int npx) {
+    GifOut g = {f, {0}, 0, 0, 0};
+    fputc(8, f);
+    int *dict = malloc(sizeof(int) * 4096 * 256); /* child table: code*256+byte -> code */
+    int next, size;
+#define LZW_RESET() do { memset(dict, 0xff, sizeof(int) * 4096 * 256); next = 258; size = 9; } while (0)
+    LZW_RESET();
+    gif_code(&g, 256, size);
+    int cur = idx[0];
+    for (int i = 1; i < npx; i++) {
+        int c = idx[i], *slot = &dict[cur * 256 + c];
+        if (*slot >= 0) { cur = *slot; continue; }
+        gif_code(&g, cur, size);
+        if (next < 4096) {
+            if (next == (1 << size)) size++;
+            *slot = next++;
+        } else {
+            gif_code(&g, 256, size);
+            LZW_RESET();
+        }
+        cur = c;
+    }
+    gif_code(&g, cur, size);
+    gif_code(&g, 257, size);
+    if (g.nb) { g.buf[g.n++] = g.acc & 255; }
+    gif_flush(&g);
+    fputc(0, f);
+    free(dict);
+#undef LZW_RESET
+}
+
+static void render_gif(Reply *r, char **a, int n) {
+    float from, to, step;
+    if (tick_range(r, a, &n, &from, &to, &step)) return;
+    int w = S.w, h = S.h;
+    if (n == 5 && (parse_i(a[3], &w) || parse_i(a[4], &h) || w < 16 || h < 16 || w > 2048 || h > 2048)) ERR("W H in 16..2048");
+    if ((n != 3 && n != 5) || a[2][0] != '/') ERR("usage: render gif PATH [W H] [--from T --to T --step S]");
+    int nf = (int)floorf((to - from) / step + 1e-4f) + 1;
+    if ((long long)nf * w * h > 60000000LL) ERR("too big: %d frames of %dx%d; lower the size or raise --step", nf, w, h);
+    uint32_t *all = malloc(sizeof(uint32_t) * (size_t)nf * w * h);
+    Target t;
+    if (!all || !target_alloc(&t, w, h)) { free(all); ERR("out of memory"); }
+    for (int i = 0; i < nf; i++) { render(&t, from + step * i); memcpy(all + (size_t)i * w * h, t.px, sizeof(uint32_t) * (size_t)w * h); }
+    target_free(&t);
+    size_t tot = (size_t)nf * w * h, stride = tot / 200000 + 1, ns = 0;
+    uint32_t *sample = malloc(sizeof(uint32_t) * (tot / stride + 1));
+    for (size_t i = 0; i < tot; i += stride) sample[ns++] = all[i] & 0xffffff;
+    uint32_t pal[256];
+    int np = median_cut(sample, (int)ns, 256, pal);
+    free(sample);
+    short *cache = malloc(sizeof(short) * 32768);
+    for (int i = 0; i < 32768; i++) cache[i] = -1;
+    unsigned char *idx = malloc((size_t)w * h);
+    FILE *f = fopen(a[2], "wb");
+    if (!f) { free(all); free(cache); free(idx); ERR("cannot write %s", a[2]); }
+    fwrite("GIF89a", 1, 6, f);
+    unsigned char lsd[7] = {(unsigned char)(w & 255), (unsigned char)(w >> 8), (unsigned char)(h & 255), (unsigned char)(h >> 8), 0xf7, 0, 0};
+    fwrite(lsd, 1, 7, f);
+    for (int i = 0; i < 256; i++) {
+        uint32_t c = i < np ? pal[i] : 0;
+        fputc((c >> 16) & 255, f); fputc((c >> 8) & 255, f); fputc(c & 255, f);
+    }
+    static const unsigned char loop[19] = {0x21, 0xff, 0x0b, 'N', 'E', 'T', 'S', 'C', 'A', 'P', 'E', '2', '.', '0', 3, 1, 0, 0, 0};
+    fwrite(loop, 1, 19, f);
+    int delay = (int)lroundf(step * 5); /* 1 tick = 5/100 s */
+    if (delay < 2) delay = 2;
+    for (int fi = 0; fi < nf; fi++) {
+        const uint32_t *px = all + (size_t)fi * w * h;
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            uint32_t c = px[i];
+            int key = (int)(((c >> 19) & 31) << 10 | ((c >> 11) & 31) << 5 | ((c >> 3) & 31));
+            if (cache[key] < 0) {
+                uint32_t q = nearest_col(c & 0xffffff, pal, np);
+                int k;
+                for (k = 0; k < np && pal[k] != q; k++) {}
+                cache[key] = (short)k;
+            }
+            idx[i] = (unsigned char)cache[key];
+        }
+        unsigned char gce[8] = {0x21, 0xf9, 4, 0, (unsigned char)(delay & 255), (unsigned char)(delay >> 8), 0, 0};
+        fwrite(gce, 1, 8, f);
+        unsigned char id[10] = {0x2c, 0, 0, 0, 0, (unsigned char)(w & 255), (unsigned char)(w >> 8), (unsigned char)(h & 255), (unsigned char)(h >> 8), 0};
+        fwrite(id, 1, 10, f);
+        gif_lzw(f, idx, w * h);
+    }
+    fputc(0x3b, f);
+    fclose(f);
+    free(all); free(cache); free(idx);
+    sappend(&r->line, "ok %s: %d frames %dx%d, ticks %g..%g step %g (%.2fs per frame)", a[2], nf, w, h, from, to, step, delay / 100.0);
+}
+
+static double frame_luma(const Tex *t, int f) {
+    int ox, oy;
+    frame_xy(t, f, &ox, &oy);
+    double s = 0;
+    int n = 0;
+    for (int y = 0; y < t->fh; y++)
+        for (int x = 0; x < t->fw; x++) {
+            uint32_t c = t->px[(size_t)(oy + y) * t->w + ox + x];
+            if ((c >> 24) < 128) continue;
+            s += luma_of(c);
+            n++;
+        }
+    return n ? s / n : 0;
+}
+
+static void texture_timeline(Reply *r, char **a, int n) {
+    char *tk = take_opt(a, &n, "--ticks");
+    if (n != 4 || a[3][0] != '/') ERR("usage: texture timeline ID PATH [--ticks N]");
+    Tex *t = tex_arg(r, a[2]);
+    if (!t) return;
+    if (!t->src) ERR("texture %s not found", a[2]);
+    if (t->nfr < 2) ERR("%s is not animated (no .png.mcmeta animation with 2+ frames)", a[2]);
+    int N = t->total * 3 > 200 ? t->total * 3 : 200; /* a few cycles */
+    if (N > 2400) N = 2400;
+    if (tk && (parse_i(tk, &N) || N < 1 || N > 20000)) ERR("--ticks 1..20000");
+    if (N < 1) N = 1;
+    double *L = malloc(sizeof(double) * N);
+    int *F = malloc(sizeof(int) * N);
+    double *fl = malloc(sizeof(double) * t->nfr);
+    for (int f = 0; f < t->nfr; f++) fl[f] = frame_luma(t, f);
+    double lmin = 1e9, lmax = -1e9;
+    for (int i = 0; i < N; i++) {
+        int m = t->total ? i % t->total : 0, k = 0;
+        while (k < t->nseq - 1 && m >= t->stime[k]) { m -= t->stime[k]; k++; }
+        double wb = t->interp ? (double)m / t->stime[k] : 0;
+        F[i] = t->sidx[k];
+        L[i] = fl[t->sidx[k]] * (1 - wb) + fl[t->sidx[(k + 1) % t->nseq]] * wb;
+        if (L[i] < lmin) lmin = L[i];
+        if (L[i] > lmax) lmax = L[i];
+    }
+    /* image: legend of frames, then colour strip and brightness graph */
+    int W = N <= 1200 ? N * (1200 / N > 4 ? 4 : 1200 / N > 0 ? 1200 / N : 1) : 1200;
+    if (W < 200) W = 200;
+    int thumb = 48, legend_h = thumb + FONT_H + 8, strip = 18, graph = 90, axis = FONT_H + 6;
+    int Wt = W + 60;
+    int nleg = t->nfr < 24 ? t->nfr : 24;
+    if (Wt < nleg * (thumb + 10) + 10) Wt = nleg * (thumb + 10) + 10;
+    Sheet sh;
+    if (sheet_new(&sh, Wt, legend_h + strip + graph + axis + 12)) { free(L); free(F); free(fl); ERR("out of memory"); }
+    long long *time_in = calloc((size_t)t->nfr, sizeof(long long));
+    for (int i = 0; i < N; i++) time_in[F[i]]++;
+    for (int f = 0; f < nleg; f++) {
+        int ox, oy;
+        frame_xy(t, f, &ox, &oy);
+        int x0 = 10 + f * (thumb + 10);
+        for (int y = 0; y < thumb; y++)
+            for (int x = 0; x < thumb; x++) {
+                uint32_t c = t->px[(size_t)(oy + y * t->fh / thumb) * t->w + ox + x * t->fw / thumb];
+                if ((c >> 24) < 128) c = ((x / 6 + y / 6) & 1) ? 0x555555 : 0x777777;
+                sh.px[(size_t)(4 + y) * Wt + x0 + x] = 0xff000000u | c;
+            }
+        char lb[32];
+        double pc = 100.0 * time_in[f] / N;
+        if (pc > 0 && pc < 0.5) snprintf(lb, sizeof lb, "%d:<1%%", f);
+        else snprintf(lb, sizeof lb, "%d:%d%%", f, (int)(pc + 0.5));
+        draw_text(sh.px, sh.w, sh.h, x0, 6 + thumb, lb, 0xd8d8d8);
+    }
+    int sy = legend_h, gy = legend_h + strip + 4;
+    double span = lmax - lmin < 1 ? 1 : lmax - lmin;
+    for (int x = 0; x < W; x++) {
+        int i = (int)((long long)x * N / W);
+        int g = (int)(L[i]);
+        if (g > 255) g = 255;
+        for (int y = 0; y < strip; y++) sh.px[(size_t)(sy + y) * Wt + 50 + x] = 0xff000000u | (uint32_t)g << 16 | (uint32_t)g << 8 | (uint32_t)g;
+        int yv = gy + graph - 1 - (int)((L[i] - lmin) / span * (graph - 2));
+        for (int y = yv; y < gy + graph; y++) sh.px[(size_t)y * Wt + 50 + x] = y == yv ? 0xfff0c040u : 0xff3a3320u;
+    }
+    char lb[64];
+    snprintf(lb, sizeof lb, "%.0f", lmax);
+    draw_text(sh.px, sh.w, sh.h, 4, gy, lb, 0xb0b0b0);
+    snprintf(lb, sizeof lb, "%.0f", lmin);
+    draw_text(sh.px, sh.w, sh.h, 4, gy + graph - FONT_H, lb, 0xb0b0b0);
+    for (int s = 0; s <= 10; s++) {
+        int x = 50 + s * (W - 1) / 10;
+        snprintf(lb, sizeof lb, "%.1fs", (double)N * s / 10 / 20.0);
+        draw_text(sh.px, sh.w, sh.h, x - 8, gy + graph + 4, lb, 0x909090);
+    }
+    int rc = png_write(a[3], sh.px, sh.w, sh.h, 0);
+    free(sh.px);
+    /* numbers. A blink is a brightness jump, not a frame change: fire changes frame every
+       tick but drifts smoothly. Jumps are steps larger than a quarter of the brightness range. */
+    r->has_data = 1;
+    int changes = 0;
+    for (int i = 1; i < N; i++) changes += F[i] != F[i - 1];
+    sappend(&r->data, "cycle %d ticks (%.1fs), %d frames in sequence, %s\n", t->total, t->total / 20.0, t->nseq, t->interp ? "interpolated" : "not interpolated");
+    sappend(&r->data, "over %d ticks (%.1fs): %d frame changes, brightness %.0f..%.0f\n", N, N / 20.0, changes, lmin, lmax);
+    double thr = fmax(6, (lmax - lmin) * 0.25);
+    int nj = 0, last = -1, gmin = 1 << 30, gmax = 0, ng = 0;
+    double gs = 0, gs2 = 0;
+    for (int i = 1; i < N; i++) {
+        if (fabs(L[i] - L[i - 1]) < thr) continue;
+        nj++;
+        if (last >= 0) {
+            int g = i - last;
+            ng++; gs += g; gs2 += (double)g * g;
+            if (g < gmin) gmin = g;
+            if (g > gmax) gmax = g;
+        }
+        last = i;
+    }
+    if (lmax - lmin < 6) sappend(&r->data, "brightness steady: no visible blink\n");
+    else if (!nj) sappend(&r->data, "brightness changes gradually (no jumps): reads as a smooth shimmer, not a blink\n");
+    else if (ng && gmin == t->total && gmax == t->total)
+        sappend(&r->data, "one brightness jump per cycle (every %.1fs), gradual otherwise: a faint pulse at the loop seam\n", t->total / 20.0);
+    else if (ng < 3) sappend(&r->data, "%d brightness jump%s: too few to judge the rhythm (raise --ticks)\n", nj, nj == 1 ? "" : "s");
+    else {
+        double mean = gs / ng, cv = sqrt(fmax(0, gs2 / ng - mean * mean)) / mean;
+        sappend(&r->data, "%d brightness jumps, %d..%d ticks apart (mean %.1f, variation %.0f%%): %s\n", nj, gmin, gmax, mean, cv * 100,
+                cv < 0.15 ? "REGULAR, reads as a steady mechanical blink" : cv < 0.4 ? "somewhat irregular" : "irregular, reads as a flicker");
+    }
+    for (int f = 0; f < t->nfr; f++)
+        sappend(&r->data, "frame %d: %.1f%% of the time, brightness %.0f\n", f, 100.0 * time_in[f] / N, fl[f]);
+    free(time_in); free(L); free(F); free(fl);
+    if (rc) ERR("cannot write %s", a[3]);
+    sappend(&r->line, "ok %s: %d ticks", a[3], N);
+}
+
+/* ------------------------------------------------------------------ check */
+
+typedef struct { Str out; int err, warn, info, files; } Chk;
+
+static void ck(Chk *c, int sev, const char *file, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void ck(Chk *c, int sev, const char *file, const char *fmt, ...) {
+    char b[800];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (sev == 2) c->err++;
+    else if (sev == 1) c->warn++;
+    else c->info++;
+    sappend(&c->out, "%-5s %s: %s\n", sev == 2 ? "error" : sev == 1 ? "warn" : "info", file, b);
+}
+
+static int is_dir_name(const char *s) {
+    for (int k = 0; k < 6; k++) if (!strcmp(s, DIRN[k])) return 1;
+    return 0;
+}
+static int key_in(const char *k, const char *const *list) {
+    for (int i = 0; list[i]; i++) if (!strcmp(k, list[i])) return 1;
+    return 0;
+}
+static int num3(const J *j, double lo, double hi) {
+    if (!j || j->t != J_ARR || j->n != 3) return 0;
+    for (int i = 0; i < 3; i++) { J *v = j->items[i]; if (v->t != J_NUM || v->num < lo || v->num > hi) return 0; }
+    return 1;
+}
+static int res_exists(const char *kind, const char *id, const char *defdir, const char *ext) {
+    RId r;
+    char p[PATH_MAX];
+    if (rid_parse(id, &r, defdir)) return 0;
+    return res_find(kind, &r, ext, p, sizeof p, NULL) != 0;
+}
+
+/* The game bakes model textures only from the block and item atlases
+   (MaterialBaker): textures under block/ and item/, a few singles, and
+   generated trim permutations. A file anywhere else shows as missing. */
+typedef struct { int kind; char a[300], b[300]; } AtlasSrc; /* 0 dir (a=source b=prefix), 1 single (a=id), 2 generated (a=id) */
+static AtlasSrc *atl;
+static int natl, catl, atl_vanilla;
+
+static void atlas_add(int kind, const char *a, const char *b) {
+    if (natl == catl) { catl = catl ? catl * 2 : 64; atl = realloc(atl, sizeof(AtlasSrc) * catl); }
+    atl[natl].kind = kind;
+    snprintf(atl[natl].a, sizeof atl[natl].a, "%s", a);
+    snprintf(atl[natl].b, sizeof atl[natl].b, "%s", b ? b : "");
+    natl++;
+}
+
+static void atlas_load_file(const char *path) {
+    char e[200];
+    J *j = json_load(path, e, sizeof e);
+    J *src = jget(j, "sources");
+    for (int i = 0; src && src->t == J_ARR && i < src->n; i++) {
+        J *s = src->items[i];
+        const char *ty = jstr(jget(s, "type"));
+        if (!ty) continue;
+        if (!strncmp(ty, "minecraft:", 10)) ty += 10;
+        if (!strcmp(ty, "directory") && jstr(jget(s, "source")))
+            atlas_add(0, jstr(jget(s, "source")), jstr(jget(s, "prefix")));
+        else if (!strcmp(ty, "single") && jstr(jget(s, "resource"))) {
+            RId r;
+            char id[600];
+            const char *sp = jstr(jget(s, "sprite"));
+            if (!rid_parse(sp ? sp : jstr(jget(s, "resource")), &r, NULL)) { rid_str(&r, id, sizeof id); atlas_add(1, id, NULL); }
+        } else if (!strcmp(ty, "paletted_permutations")) {
+            J *tx = jget(s, "textures"), *pm = jget(s, "permutations");
+            const char *sep = jstr(jget(s, "separator"));
+            for (int k = 0; tx && tx->t == J_ARR && k < tx->n; k++)
+                for (int q = 0; pm && pm->t == J_OBJ && q < pm->n; q++) {
+                    RId r;
+                    char id[600], full[700];
+                    if (!jstr(tx->items[k]) || rid_parse(jstr(tx->items[k]), &r, NULL)) continue;
+                    rid_str(&r, id, sizeof id);
+                    snprintf(full, sizeof full, "%s%s%s", id, sep ? sep : "_", pm->keys[q]);
+                    atlas_add(2, full, NULL);
+                }
+        }
+    }
+    json_free(j);
+}
+
+static void atlas_load(void) {
+    natl = 0;
+    char vd[PATH_MAX];
+    snprintf(vd, sizeof vd, "%s/assets/minecraft/atlases", S.vanilla);
+    atl_vanilla = !access(vd, R_OK);
+    const char *roots[2] = {S.vanilla, S.project};
+    for (int ri = 0; ri < 2; ri++) {
+        char ad[PATH_MAX];
+        snprintf(ad, sizeof ad, "%s/assets", roots[ri]);
+        DIR *d = opendir(ad);
+        struct dirent *de;
+        while (d && (de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            static const char *AT[] = {"blocks", "items"};
+            for (int k = 0; k < 2; k++) {
+                char p[PATH_MAX];
+                snprintf(p, sizeof p, "%s/%s/atlases/%s.json", ad, de->d_name, AT[k]);
+                if (!access(p, R_OK)) atlas_load_file(p);
+            }
+        }
+        if (d) closedir(d);
+    }
+    if (!atl_vanilla) { atlas_add(0, "block", "block/"); atlas_add(0, "item", "item/"); } /* older extract without atlases/ */
+}
+
+/* 1 baked, 0 no file, -1 file exists but outside both atlases */
+static int sprite_ok(const char *id) {
+    RId r;
+    char key[600], p[PATH_MAX];
+    if (rid_parse(id, &r, NULL)) return 0;
+    rid_str(&r, key, sizeof key);
+    if (!strcmp(key, "minecraft:missingno")) return 1;
+    if (!atl_vanilla && !strncmp(key, "minecraft:trims/", 16)) return 1; /* generated; unknown without atlases/ */
+    int file = res_find("textures", &r, ".png", p, sizeof p, NULL) != 0;
+    for (int i = 0; i < natl; i++) {
+        const AtlasSrc *s = &atl[i];
+        if (s->kind == 2 && !strcmp(s->a, key)) return 1;
+        if (s->kind == 1 && !strcmp(s->a, key)) return file ? 1 : 0;
+        if (s->kind == 0) {
+            size_t pl = strlen(s->b);
+            if (strncmp(r.path, s->b, pl)) continue;
+            RId f = r;
+            snprintf(f.path, sizeof f.path, "%s/%s", s->a, r.path + pl);
+            if (res_find("textures", &f, ".png", p, sizeof p, NULL)) return 1;
+        }
+    }
+    return file ? -1 : 0;
+}
+
+static void check_model_file(Chk *c, const char *file, const char *id, J *j, List *texrefs) {
+    static const char *TOP[] = {"parent", "elements", "textures", "display", "ambientocclusion", "groups", "texture_size", "gui_light", "__comment", "credit", NULL};
+    static const char *EL[] = {"from", "to", "faces", "rotation", "shade", "shade_direction_override", "light_emission", "name", "__comment", "color", "uuid", NULL};
+    static const char *FACE[] = {"texture", "uv", "rotation", "cullface", "tintindex", NULL};
+    static const char *DISP[] = {"gui", "fixed", "head", "ground", "thirdperson_righthand", "thirdperson_lefthand", "firstperson_righthand", "firstperson_lefthand", "on_shelf", NULL};
+    (void)id;
+    if (j->t != J_OBJ) { ck(c, 2, file, "not a JSON object"); return; }
+    for (int i = 0; i < j->n; i++) if (!key_in(j->keys[i], TOP)) ck(c, 1, file, "unknown key \"%s\" (the game ignores it)", j->keys[i]);
+    J *par = jget(j, "parent");
+    if (par) {
+        const char *p = jstr(par);
+        if (!p) ck(c, 2, file, "parent must be a string");
+        else if (strncmp(p, "builtin/", 8) && strncmp(p, "minecraft:builtin/", 18) && !res_exists("models", p, "block", ".json"))
+            ck(c, 2, file, "parent %s not found", p);
+    }
+    J *tx = jget(j, "textures");
+    if (tx) {
+        if (tx->t != J_OBJ) ck(c, 2, file, "textures must be an object");
+        else
+            for (int i = 0; i < tx->n; i++) {
+                J *v = tx->items[i];
+                const char *s = v->t == J_STR ? v->str : jstr(jget(v, "sprite"));
+                if (!s) { ck(c, 2, file, "texture \"%s\" must be a string or {\"sprite\": ...}", tx->keys[i]); continue; }
+                if (s[0] == '#') continue;
+                list_add(texrefs, s);
+                int ok = sprite_ok(s);
+                if (!ok) ck(c, 2, file, "texture \"%s\" = %s: file not found (shows as the missing texture)", tx->keys[i], s);
+                else if (ok < 0) ck(c, 2, file, "texture \"%s\" = %s is outside the block and item atlases (only textures under block/ and item/ are baked), so it shows as the missing texture", tx->keys[i], s);
+            }
+    }
+    J *els = jget(j, "elements");
+    if (els && els->t != J_ARR) ck(c, 2, file, "elements must be an array");
+    for (int ei = 0; els && els->t == J_ARR && ei < els->n; ei++) {
+        J *e = els->items[ei];
+        if (e->t != J_OBJ) { ck(c, 2, file, "element %d is not an object", ei); continue; }
+        for (int i = 0; i < e->n; i++) if (!key_in(e->keys[i], EL)) ck(c, 1, file, "element %d: unknown key \"%s\" (ignored)", ei, e->keys[i]);
+        if (!num3(jget(e, "from"), -16, 32) || !num3(jget(e, "to"), -16, 32)) { ck(c, 2, file, "element %d: from/to must be 3 numbers in -16..32", ei); continue; }
+        for (int k = 0; k < 3; k++)
+            if (jget(e, "from")->items[k]->num > jget(e, "to")->items[k]->num) ck(c, 0, file, "element %d: from > to on axis %c, so its faces point inward (vanilla does this on purpose for inner faces)", ei, "xyz"[k]);
+        if (jget(e, "shade")) ck(c, 1, file, "element %d: \"shade\" is ignored by 26.x; use \"shade_direction_override\": \"up\" or light_emission", ei);
+        J *sdo = jget(e, "shade_direction_override");
+        if (sdo && (!jstr(sdo) || !is_dir_name(jstr(sdo)))) ck(c, 2, file, "element %d: shade_direction_override must be a direction", ei);
+        J *le = jget(e, "light_emission");
+        if (le && (le->t != J_NUM || le->num < 0 || le->num > 15 || le->num != floor(le->num))) ck(c, 2, file, "element %d: light_emission must be an integer 0..15", ei);
+        J *ro = jget(e, "rotation");
+        if (ro) {
+            if (ro->t != J_OBJ || !num3(jget(ro, "origin"), -1e9, 1e9)) ck(c, 2, file, "element %d: rotation needs origin [x,y,z]", ei);
+            else if (jget(ro, "axis")) {
+                const char *ax = jstr(jget(ro, "axis"));
+                if (!ax || (strcmp(ax, "x") && strcmp(ax, "y") && strcmp(ax, "z"))) ck(c, 2, file, "element %d: rotation axis must be x, y or z", ei);
+                if (!jget(ro, "angle") || jget(ro, "angle")->t != J_NUM) ck(c, 2, file, "element %d: rotation needs a numeric angle", ei);
+            } else if (!jget(ro, "x") && !jget(ro, "y") && !jget(ro, "z")) ck(c, 2, file, "element %d: rotation needs axis+angle or x/y/z", ei);
+        }
+        J *fs = jget(e, "faces");
+        if (!fs || fs->t != J_OBJ) { ck(c, 2, file, "element %d: faces must be an object", ei); continue; }
+        if (!fs->n) ck(c, 1, file, "element %d: no faces (invisible)", ei);
+        for (int fi = 0; fi < fs->n; fi++) {
+            const char *dn = fs->keys[fi];
+            J *f = fs->items[fi];
+            if (!is_dir_name(dn)) { ck(c, 2, file, "element %d: \"%s\" is not a face direction", ei, dn); continue; }
+            if (f->t != J_OBJ) { ck(c, 2, file, "element %d %s: face must be an object", ei, dn); continue; }
+            for (int i = 0; i < f->n; i++) if (!key_in(f->keys[i], FACE)) ck(c, 1, file, "element %d %s: unknown key \"%s\" (ignored)", ei, dn, f->keys[i]);
+            const char *tt = jstr(jget(f, "texture"));
+            if (!tt || !*tt) ck(c, 2, file, "element %d %s: face needs a texture", ei, dn);
+            else if (strchr(tt, ':') || strchr(tt, '/'))
+                ck(c, 2, file, "element %d %s: face texture \"%s\" must name a slot of \"textures\" (like \"#side\"), not a texture id", ei, dn, tt);
+            J *uv = jget(f, "uv");
+            if (uv) {
+                int ok = uv->t == J_ARR && uv->n == 4;
+                for (int k = 0; ok && k < 4; k++) ok = uv->items[k]->t == J_NUM;
+                if (!ok) ck(c, 2, file, "element %d %s: uv must be 4 numbers", ei, dn);
+                else for (int k = 0; k < 4; k++) if (uv->items[k]->num < 0 || uv->items[k]->num > 16) { ck(c, 1, file, "element %d %s: uv outside 0..16 reads past the texture edge (in game that shows a neighbouring sprite from the atlas)", ei, dn); break; }
+            }
+            J *fr = jget(f, "rotation");
+            if (fr && (fr->t != J_NUM || ((int)fr->num % 90) || fr->num < 0 || fr->num > 270)) ck(c, 2, file, "element %d %s: face rotation must be 0, 90, 180 or 270", ei, dn);
+            J *cf = jget(f, "cullface");
+            if (cf && (!jstr(cf) || (!is_dir_name(jstr(cf)) && strcmp(jstr(cf), "bottom")))) ck(c, 2, file, "element %d %s: cullface must be a direction", ei, dn);
+            J *ti = jget(f, "tintindex");
+            if (ti && ti->t != J_NUM) ck(c, 2, file, "element %d %s: tintindex must be a number", ei, dn);
+        }
+    }
+    J *ds = jget(j, "display");
+    if (ds && ds->t == J_OBJ)
+        for (int i = 0; i < ds->n; i++) {
+            if (!key_in(ds->keys[i], DISP)) ck(c, 1, file, "display: unknown slot \"%s\"", ds->keys[i]);
+            J *d = ds->items[i];
+            static const char *TR[] = {"rotation", "translation", "scale", NULL};
+            for (int k = 0; TR[k]; k++) if (jget(d, TR[k]) && !num3(jget(d, TR[k]), -1e9, 1e9)) ck(c, 2, file, "display %s: %s must be 3 numbers", ds->keys[i], TR[k]);
+        }
+}
+
+/* a model the game bakes (used by a blockstate or item): every face texture must resolve */
+static void check_baked_model(Chk *c, const char *from, const char *mid, int code_drawn) {
+    RModel m;
+    if (resolve_model(mid, &m, NULL)) { ck(c, 2, from, "model %s: %s", mid, m.err); rmodel_free(&m); return; }
+    if (m.generated) {
+        if (!jget(m.textures, "layer0")) ck(c, 2, from, "model %s: item/generated without layer0", mid);
+    } else if (!m.entity) {
+        if ((!m.elements || !m.elements->n) && !code_drawn && !strstr(mid, "air"))
+            ck(c, 0, from, "model %s has no elements: draws nothing unless code renders the block (block entity, fluid)", mid);
+        List undef = {0};
+        for (int ei = 0; m.elements && ei < m.elements->n; ei++) {
+            J *fs = jget(m.elements->items[ei], "faces");
+            for (int fi = 0; fs && fs->t == J_OBJ && fi < fs->n; fi++) {
+                const char *tt = jstr(jget(fs->items[fi], "texture"));
+                if (!tt || strchr(tt, ':') || strchr(tt, '/')) continue; /* reported on the model file */
+                if (!face_ref(m.textures, tt)) list_add(&undef, tt[0] == '#' ? tt + 1 : tt);
+            }
+        }
+        for (int i = 0; i < undef.n; i++) {
+            int dup = 0;
+            for (int k = 0; k < i && !dup; k++) dup = !strcmp(undef.v[k], undef.v[i]);
+            if (!dup) ck(c, 2, from, "model %s: texture slot #%s is used by faces but never defined (missing texture in game)", mid, undef.v[i]);
+        }
+        list_free(&undef);
+        const char *pt = resolve_ref(m.textures, "#particle");
+        if (!pt) ck(c, 1, from, "model %s: no particle texture (breaking particles show the missing texture)", mid);
+    }
+    rmodel_free(&m);
+}
+
+static void check_variant_obj(Chk *c, const char *file, const char *where, const J *v, List *baked) {
+    static const char *VK[] = {"model", "x", "y", "z", "uvlock", "weight", NULL};
+    const J *list = v;
+    int n = v->t == J_ARR ? v->n : 1;
+    if (v->t == J_ARR && !v->n) { ck(c, 2, file, "%s: empty model list", where); return; }
+    for (int i = 0; i < n; i++) {
+        const J *o = v->t == J_ARR ? list->items[i] : v;
+        if (o->t != J_OBJ) { ck(c, 2, file, "%s: entry must be an object", where); continue; }
+        for (int k = 0; k < o->n; k++) if (!key_in(o->keys[k], VK)) ck(c, 1, file, "%s: unknown key \"%s\" (ignored)", where, o->keys[k]);
+        const char *m = jstr(jget(o, "model"));
+        if (!m) { ck(c, 2, file, "%s: entry needs a model", where); continue; }
+        if (!res_exists("models", m, "block", ".json")) ck(c, 2, file, "%s: model %s not found", where, m);
+        else list_add(baked, m);
+        static const char *ROT[] = {"x", "y", "z", NULL};
+        for (int k = 0; ROT[k]; k++) {
+            J *r = jget(o, ROT[k]);
+            if (r && (r->t != J_NUM || ((int)r->num % 90) || r->num != floor(r->num))) ck(c, 2, file, "%s: %s rotation must be a multiple of 90", where, ROT[k]);
+        }
+        J *w = jget(o, "weight");
+        if (w && (w->t != J_NUM || w->num < 1)) ck(c, 2, file, "%s: weight must be a positive integer", where);
+    }
+}
+
+static void check_when(Chk *c, const char *file, int part, const J *w) {
+    if (w->t != J_OBJ) { ck(c, 2, file, "multipart %d: when must be an object", part); return; }
+    J *or = jget(w, "OR"), *and = jget(w, "AND");
+    if (or || and) {
+        J *l = or ? or : and;
+        if (w->n != 1) ck(c, 2, file, "multipart %d: OR/AND must be the only key", part);
+        if (l->t != J_ARR) { ck(c, 2, file, "multipart %d: OR/AND takes a list", part); return; }
+        for (int i = 0; i < l->n; i++) check_when(c, file, part, l->items[i]);
+        return;
+    }
+    for (int i = 0; i < w->n; i++)
+        if (w->items[i]->t != J_STR && w->items[i]->t != J_BOOL && w->items[i]->t != J_NUM)
+            ck(c, 2, file, "multipart %d: condition %s must be a value like \"a|b\"", part, w->keys[i]);
+}
+
+static void check_blockstate(Chk *c, const char *file, const char *ns, const char *name, J *j, List *baked, int want_items, int want_lang, const J *lang) {
+    if (j->t != J_OBJ) { ck(c, 2, file, "not a JSON object"); return; }
+    J *vars = jget(j, "variants"), *mp = jget(j, "multipart");
+    for (int i = 0; i < j->n; i++)
+        if (strcmp(j->keys[i], "variants") && strcmp(j->keys[i], "multipart")) ck(c, 1, file, "unknown key \"%s\" (ignored)", j->keys[i]);
+    if (vars && mp) ck(c, 2, file, "has both variants and multipart");
+    if (!vars && !mp) ck(c, 2, file, "needs variants or multipart");
+    if (vars) {
+        if (vars->t != J_OBJ) ck(c, 2, file, "variants must be an object");
+        else {
+            static PDom dom[32];
+            int nd = 0;
+            char props0[512] = "";
+            int mixed = 0;
+            for (int i = 0; i < vars->n; i++) {
+                char where[600], kb[512], names[512] = "";
+                snprintf(where, sizeof where, "variant \"%s\"", vars->keys[i]);
+                check_variant_obj(c, file, where, vars->items[i], baked);
+                snprintf(kb, sizeof kb, "%s", vars->keys[i]);
+                for (char *pr = strtok(kb, ","); pr; pr = strtok(NULL, ",")) {
+                    char *eq = strchr(pr, '=');
+                    if (!eq) { if (*pr) ck(c, 2, file, "variant key \"%s\": expected prop=value", vars->keys[i]); continue; }
+                    *eq = 0;
+                    pdom_add(dom, &nd, pr, eq + 1);
+                    strncat(names, pr, sizeof names - strlen(names) - 2);
+                    strcat(names, ",");
+                }
+                if (!i) snprintf(props0, sizeof props0, "%s", names);
+                else if (strcmp(props0, names)) mixed = 1;
+            }
+            if (mixed) ck(c, 1, file, "variant keys use different property sets; every block state must match exactly one key");
+            else if (nd) {
+                long long prod = 1;
+                for (int i = 0; i < nd; i++) prod *= dom[i].nv;
+                if (prod > vars->n && prod <= 100000) {
+                    /* list a few missing combinations */
+                    int odo[32] = {0}, shown = 0;
+                    long long missing = 0;
+                    for (long long it = 0; it < prod; it++) {
+                        int found = 0;
+                        for (int k = 0; k < vars->n && !found; k++) {
+                            int ok = 1;
+                            for (int q = 0; q < nd && ok; q++) if (key_has(vars->keys[k], dom[q].k, dom[q].v[odo[q]]) != 1) ok = 0;
+                            found = ok;
+                        }
+                        if (!found) {
+                            missing++;
+                            if (shown++ < 4) {
+                                Str s = {0};
+                                for (int q = 0; q < nd; q++) sappend(&s, "%s%s=%s", q ? "," : "", dom[q].k, dom[q].v[odo[q]]);
+                                ck(c, 1, file, "no variant for %s (if the block has that state, it renders as the missing model)", s.buf);
+                                sfree(&s);
+                            }
+                        }
+                        for (int q = nd - 1; q >= 0; q--) { if (++odo[q] < dom[q].nv) break; odo[q] = 0; }
+                    }
+                    if (missing > 4) ck(c, 1, file, "... %lld combinations without a variant in all", missing);
+                }
+            }
+        }
+    }
+    if (mp) {
+        if (mp->t != J_ARR) ck(c, 2, file, "multipart must be a list");
+        else
+            for (int i = 0; i < mp->n; i++) {
+                J *p = mp->items[i];
+                char where[64];
+                snprintf(where, sizeof where, "multipart %d", i);
+                if (p->t != J_OBJ || !jget(p, "apply")) { ck(c, 2, file, "%s: needs apply", where); continue; }
+                for (int k = 0; k < p->n; k++) if (strcmp(p->keys[k], "when") && strcmp(p->keys[k], "apply")) ck(c, 1, file, "%s: unknown key \"%s\"", where, p->keys[k]);
+                check_variant_obj(c, file, where, jget(p, "apply"), baked);
+                if (jget(p, "when")) check_when(c, file, i, jget(p, "when"));
+            }
+    }
+    if (want_items) {
+        char id[700];
+        snprintf(id, sizeof id, "%s:%s", ns, name);
+        RId r;
+        char p[PATH_MAX];
+        if (!rid_parse(id, &r, NULL) && !res_find("items", &r, ".json", p, sizeof p, NULL))
+            ck(c, 1, file, "no items/%s.json: if the block has an item, it shows as missing in inventories", name);
+    }
+    if (want_lang) {
+        char key[700];
+        snprintf(key, sizeof key, "block.%s.%s", ns, name);
+        if (!jget(lang, key)) ck(c, 1, file, "no \"%s\" in lang/en_us.json (the name shows as the raw key)", key);
+    }
+}
+
+/* one item model node, walked the way ItemModels' codecs read them */
+static void check_item_node(Chk *c, const char *file, const char *where, const J *o, List *baked) {
+    if (!o || o->t != J_OBJ) { ck(c, 2, file, "%s must be an item model object", where); return; }
+    const char *ty = jstr(jget(o, "type"));
+    if (!ty) { ck(c, 2, file, "%s needs a \"type\"", where); return; }
+    if (!strncmp(ty, "minecraft:", 10)) ty += 10;
+    char sub[300];
+    if (!strcmp(ty, "model") || !strcmp(ty, "special")) {
+        const char *key = !strcmp(ty, "model") ? "model" : "base", *m = jstr(jget(o, key));
+        if (!m) { ck(c, 2, file, "%s: %s needs \"%s\"", where, ty, key); return; }
+        if (!res_exists("models", m, "item", ".json")) ck(c, 2, file, "%s: model %s not found", where, m);
+        else list_add(baked, m);
+        if (!strcmp(ty, "special") && !jget(o, "model")) ck(c, 2, file, "%s: special needs a \"model\" (the renderer)", where);
+    } else if (!strcmp(ty, "composite")) {
+        J *ms = jget(o, "models");
+        if (!ms || ms->t != J_ARR) ck(c, 2, file, "%s: composite needs a \"models\" list", where);
+        for (int i = 0; ms && ms->t == J_ARR && i < ms->n; i++) { snprintf(sub, sizeof sub, "%s.models[%d]", where, i); check_item_node(c, file, sub, ms->items[i], baked); }
+    } else if (!strcmp(ty, "condition")) {
+        static const char *K[] = {"on_true", "on_false"};
+        for (int k = 0; k < 2; k++) { snprintf(sub, sizeof sub, "%s.%s", where, K[k]); check_item_node(c, file, sub, jget(o, K[k]), baked); }
+    } else if (!strcmp(ty, "select") || !strcmp(ty, "range_dispatch")) {
+        int sel = !strcmp(ty, "select");
+        J *cs = jget(o, sel ? "cases" : "entries");
+        if (!cs || cs->t != J_ARR) ck(c, 2, file, "%s: %s needs a \"%s\" list", where, ty, sel ? "cases" : "entries");
+        for (int i = 0; cs && cs->t == J_ARR && i < cs->n; i++) {
+            snprintf(sub, sizeof sub, "%s.%s[%d].model", where, sel ? "cases" : "entries", i);
+            check_item_node(c, file, sub, jget(cs->items[i], "model"), baked);
+        }
+        if (jget(o, "fallback")) { snprintf(sub, sizeof sub, "%s.fallback", where); check_item_node(c, file, sub, jget(o, "fallback"), baked); }
+    } else if (strcmp(ty, "empty") && strcmp(ty, "bundle/selected_item"))
+        ck(c, 1, file, "%s: unknown item model type %s (fine only if a mod registers it)", where, jstr(jget(o, "type")));
+}
+
+static void check_texture(Chk *c, const char *file, const char *png) {
+    int w, h;
+    uint32_t *px;
+    char e[200];
+    if (png_read(png, &w, &h, &px, e, sizeof e)) { ck(c, 2, file, "cannot read PNG: %s", e); return; }
+    free(px);
+    char mp[PATH_MAX];
+    snprintf(mp, sizeof mp, "%s.mcmeta", png);
+    if (access(mp, R_OK)) return;
+    J *m = json_load(mp, e, sizeof e);
+    if (!m) { ck(c, 2, file, ".mcmeta: %s", e); return; }
+    J *an = jget(m, "animation");
+    if (an) {
+        int mn = w < h ? w : h;
+        int fw = (int)jnum(jget(an, "width"), mn), fh = (int)jnum(jget(an, "height"), mn);
+        if (fw < 1 || fh < 1 || w % fw || h % fh) ck(c, 2, file, "animation frame %dx%d does not divide the %dx%d image", fw, fh, w, h);
+        else {
+            int nfr = (w / fw) * (h / fh);
+            J *fr = jget(an, "frames");
+            for (int i = 0; fr && fr->t == J_ARR && i < fr->n; i++) {
+                J *f = fr->items[i];
+                int idx = (int)jnum(f->t == J_OBJ ? jget(f, "index") : f, -1);
+                if (idx < 0 || idx >= nfr) ck(c, 2, file, "animation frame %d: index %d out of range 0..%d", i, idx, nfr - 1);
+                if (f->t == J_OBJ && jget(f, "time") && jnum(jget(f, "time"), 1) < 1) ck(c, 2, file, "animation frame %d: time must be >= 1", i);
+            }
+            J *ft = jget(an, "frametime");
+            if (ft && jnum(ft, 1) < 1) ck(c, 2, file, "frametime must be >= 1");
+        }
+    }
+    json_free(m);
+}
+
+static void cmd_check(Reply *r, char **a, int n) {
+    int vanilla = take_flag(a, &n, "--vanilla");
+    atlas_load();
+    const char *root = vanilla ? S.vanilla : S.project;
+    Chk c = {{0}, 0, 0, 0, 0};
+    List baked = {0}, texrefs = {0}, projtex = {0}, models = {0};
+    char ad[PATH_MAX];
+    snprintf(ad, sizeof ad, "%s/assets", root);
+    DIR *d = opendir(ad);
+    if (!d) ERR("no assets/ under %s", root);
+    struct dirent *de;
+    List nss = {0};
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        int want = n < 2;
+        for (int i = 1; i < n; i++) if (!strcmp(a[i], de->d_name)) want = 1;
+        if (want) list_add(&nss, de->d_name);
+    }
+    closedir(d);
+    if (nss.n > 1) qsort(nss.v, (size_t)nss.n, sizeof nss.v[0], cmp_strp);
+    if (!nss.n) { list_free(&nss); ERR("no matching namespace under %s/assets", root); }
+    sputn(&c.out, "", 0);
+    if (!atl_vanilla) ck(&c, 1, "vanilla", "the vanilla extract has no atlases/ (made by an older cube): run `cube assets fetch` again for exact atlas checks");
+    for (int ni = 0; ni < nss.n; ni++) {
+        const char *ns = nss.v[ni];
+        char dir[PATH_MAX], rel[PATH_MAX], path[PATH_MAX], e[300];
+        /* models: shape of each file */
+        List l = {0};
+        snprintf(dir, sizeof dir, "%s/%s/models", ad, ns);
+        walk_sorted(dir, ".json", &l);
+        for (int i = 0; i < l.n; i++) {
+            snprintf(path, sizeof path, "%s/%s.json", dir, l.v[i]);
+            snprintf(rel, sizeof rel, "%s/models/%s.json", ns, l.v[i]);
+            c.files++;
+            J *j = json_load(path, e, sizeof e);
+            if (!j) { ck(&c, 2, rel, "%s", e); continue; }
+            char id[PATH_MAX];
+            snprintf(id, sizeof id, "%s:%s", ns, l.v[i]);
+            list_add(&models, id);
+            check_model_file(&c, rel, id, j, &texrefs);
+            json_free(j);
+        }
+        list_free(&l);
+        /* blockstates */
+        J *lang = NULL;
+        snprintf(path, sizeof path, "%s/%s/lang/en_us.json", ad, ns);
+        int want_lang = !vanilla && !access(path, R_OK);
+        if (want_lang) lang = json_load(path, e, sizeof e);
+        if (!vanilla && !want_lang) {
+            snprintf(dir, sizeof dir, "%s/%s/blockstates", ad, ns);
+            if (!access(dir, R_OK)) ck(&c, 1, ns, "no lang/en_us.json: block names show as raw keys");
+        }
+        snprintf(dir, sizeof dir, "%s/%s/blockstates", ad, ns);
+        walk_sorted(dir, ".json", &l);
+        for (int i = 0; i < l.n; i++) {
+            snprintf(path, sizeof path, "%s/%s.json", dir, l.v[i]);
+            snprintf(rel, sizeof rel, "%s/blockstates/%s.json", ns, l.v[i]);
+            c.files++;
+            J *j = json_load(path, e, sizeof e);
+            if (!j) { ck(&c, 2, rel, "%s", e); continue; }
+            List bk = {0};
+            check_blockstate(&c, rel, ns, l.v[i], j, &bk, !vanilla, want_lang && lang, lang);
+            for (int k = 0; k < bk.n; k++) { list_add(&baked, bk.v[k]); }
+            /* every model the blockstate bakes must resolve its textures */
+            for (int k = 0; k < bk.n; k++) {
+                int dup = 0;
+                for (int q = 0; q < k && !dup; q++) dup = !strcmp(bk.v[q], bk.v[k]);
+                if (!dup) check_baked_model(&c, rel, bk.v[k], 0);
+            }
+            list_free(&bk);
+            json_free(j);
+        }
+        list_free(&l);
+        json_free(lang);
+        /* items */
+        snprintf(dir, sizeof dir, "%s/%s/items", ad, ns);
+        walk_sorted(dir, ".json", &l);
+        for (int i = 0; i < l.n; i++) {
+            snprintf(path, sizeof path, "%s/%s.json", dir, l.v[i]);
+            snprintf(rel, sizeof rel, "%s/items/%s.json", ns, l.v[i]);
+            c.files++;
+            J *j = json_load(path, e, sizeof e);
+            if (!j) { ck(&c, 2, rel, "%s", e); continue; }
+            static const char *ITK[] = {"model", "hand_animation_on_swap", "oversized_in_gui", "swap_animation_scale", NULL};
+            for (int k = 0; j->t == J_OBJ && k < j->n; k++) if (!key_in(j->keys[k], ITK)) ck(&c, 1, rel, "unknown key \"%s\" (ignored)", j->keys[k]);
+            List bk = {0};
+            if (!jget(j, "model")) ck(&c, 2, rel, "needs \"model\"");
+            else check_item_node(&c, rel, "model", jget(j, "model"), &bk);
+            for (int k = 0; k < bk.n; k++) {
+                int dup = 0;
+                for (int q = 0; q < k && !dup; q++) dup = !strcmp(bk.v[q], bk.v[k]);
+                if (!dup) check_baked_model(&c, rel, bk.v[k], 1);
+                list_add(&baked, bk.v[k]);
+            }
+            list_free(&bk);
+            json_free(j);
+        }
+        list_free(&l);
+        /* textures */
+        snprintf(dir, sizeof dir, "%s/%s/textures", ad, ns);
+        walk_sorted(dir, ".png", &l);
+        for (int i = 0; i < l.n; i++) {
+            snprintf(path, sizeof path, "%s/%s.png", dir, l.v[i]);
+            snprintf(rel, sizeof rel, "%s/textures/%s.png", ns, l.v[i]);
+            c.files++;
+            check_texture(&c, rel, path);
+            char id[PATH_MAX];
+            snprintf(id, sizeof id, "%s:%s", ns, l.v[i]);
+            list_add(&projtex, id);
+        }
+        list_free(&l);
+    }
+    /* unused files (project only): textures no model names, models nothing bakes or inherits */
+    if (!vanilla) {
+        for (int i = 0; i < models.n; i++) {
+            RModel m;
+            if (!resolve_model(models.v[i], &m, NULL))
+                for (int k = 0; k < m.textures->n; k++) if (m.textures->items[k]->t == J_STR) list_add(&texrefs, m.textures->items[k]->str);
+            rmodel_free(&m);
+        }
+        for (int i = 0; i < projtex.n; i++) {
+            int used = 0;
+            for (int k = 0; k < texrefs.n && !used; k++) {
+                RId rr;
+                char key[600];
+                if (texrefs.v[k][0] == '#' || rid_parse(texrefs.v[k], &rr, "block")) continue;
+                rid_str(&rr, key, sizeof key);
+                used = !strcmp(key, projtex.v[i]);
+            }
+            if (!used && (strstr(projtex.v[i], ":block/") || strstr(projtex.v[i], ":item/"))) ck(&c, 0, projtex.v[i], "texture not used by any model");
+        }
+        for (int i = 0; i < models.n; i++) {
+            int used = 0;
+            for (int k = 0; k < baked.n && !used; k++) {
+                RId rr;
+                char key[600];
+                if (rid_parse(baked.v[k], &rr, "block")) continue;
+                rid_str(&rr, key, sizeof key);
+                used = !strcmp(key, models.v[i]);
+            }
+            for (int k = 0; k < models.n && !used; k++) {
+                RId rr;
+                char p[PATH_MAX], e2[200], key[600];
+                if (rid_parse(models.v[k], &rr, "block") || !res_find("models", &rr, ".json", p, sizeof p, NULL)) continue;
+                J *j = json_load(p, e2, sizeof e2);
+                const char *par = jstr(jget(j, "parent"));
+                if (par && !rid_parse(par, &rr, "block")) { rid_str(&rr, key, sizeof key); used = !strcmp(key, models.v[i]); }
+                json_free(j);
+            }
+            if (!used) ck(&c, 0, models.v[i], "model not used by any blockstate, item or child model");
+        }
+    }
+    r->has_data = 1;
+    sappend(&r->data, "%s", c.out.buf);
+    sappend(&r->line, "ok %s: %d files, %d error%s, %d warning%s, %d note%s", vanilla ? "vanilla" : "project", c.files, c.err, c.err == 1 ? "" : "s",
+            c.warn, c.warn == 1 ? "" : "s", c.info, c.info == 1 ? "" : "s");
+    sfree(&c.out);
+    list_free(&baked); list_free(&texrefs); list_free(&projtex); list_free(&models); list_free(&nss);
+}
+
 static void state_report(Reply *r) {
     sappend(&r->line, "ok pos %.4g %.4g %.4g rot %.4g %.4g %.4g fov %.4g", S.cam.pos.x, S.cam.pos.y, S.cam.pos.z,
             S.cam.yaw, S.cam.pitch, S.cam.roll, S.cam.fov);
@@ -3313,6 +4491,7 @@ static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
     if (!strcmp(c, "ping")) sappend(&r->line, "ok pong");
     else if (!strcmp(c, "camera")) cmd_camera(r, a, n);
     else if (!strcmp(c, "show")) cmd_show(r, a, n);
+    else if (!strcmp(c, "texture") && n >= 2 && !strcmp(a[1], "timeline")) texture_timeline(r, a, n);
     else if (!strcmp(c, "texture") && n >= 2 && (!strcmp(a[1], "stats") || !strcmp(a[1], "resize") || !strcmp(a[1], "quantize")))
         cmd_texture_v3(r, a, n);
     else if (!strcmp(c, "texture")) cmd_texture(r, a, n, payload, plen);
@@ -3339,7 +4518,11 @@ static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
         } else ERR("usage: block list [FILTER] | block get NAME");
     }
     else if (!strcmp(c, "export")) cmd_export(r, a, n);
+    else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "states")) render_states(r, a, n);
+    else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "ticks")) render_ticks(r, a, n);
+    else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "gif")) render_gif(r, a, n);
     else if (!strcmp(c, "render")) cmd_render(r, a, n);
+    else if (!strcmp(c, "check")) cmd_check(r, a, n);
     else if (!strcmp(c, "anim")) {
         float v;
         if (n == 2 && !strcmp(a[1], "play")) { if (!S.playing) { S.tick_t0 = now_s(); S.playing = 1; } }
@@ -3764,7 +4947,7 @@ static int abs_arg(char *out, size_t n, const char *arg) {
 }
 
 static int opt_has_value(const char *o) {
-    static const char *v[] = {"--light", "--palette-from", "--drop", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", NULL};
+    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", NULL};
     for (int k = 0; v[k]; k++) if (!strcmp(o, v[k])) return 1;
     return 0;
 }
@@ -3780,7 +4963,8 @@ static int is_path_arg(int argc, char **argv, int i) {
         pos++;
     }
     i = pos;
-    if (!strcmp(c, "render")) return i == 1;
+    if (!strcmp(c, "render")) return (!strcmp(s, "states") || !strcmp(s, "ticks") || !strcmp(s, "gif")) ? i == 2 : i == 1;
+    if (!strcmp(c, "texture") && !strcmp(s, "timeline")) return i == 3;
     if (!strcmp(c, "project") || !strcmp(c, "assets")) return i == 1;
     if (!strcmp(c, "export")) return i == 2 && strncmp(argv[i - 1], "--", 2);
     if (!strcmp(c, "texture") && !strcmp(s, "view")) return i == 3;
@@ -3962,7 +5146,7 @@ static int assets_fetch(int argc, char **argv) {
     fprintf(stderr, "cube: extracting %s\n  from %s\n", out, jar);
     mkdir(dest, 0755);
     char *uv[] = {"unzip", "-q", "-o", jar, "assets/minecraft/models/*", "assets/minecraft/textures/*",
-                  "assets/minecraft/blockstates/*", "assets/minecraft/items/*", "-d", out, NULL};
+                  "assets/minecraft/blockstates/*", "assets/minecraft/items/*", "assets/minecraft/atlases/*", "-d", out, NULL};
     int rc = run(uv);
     unlink(dl);
     if (rc) { fprintf(stderr, "cube: unzip failed (%d)\n", rc); return 1; }
@@ -4005,6 +5189,14 @@ static void usage(FILE *f) {
         "  show item NAME                    via items/NAME.json (item models, extruded sprites)\n"
         "  render PATH [W H] [--tick T]      write the view as PNG (T = game ticks, 20/s)\n"
         "  anim [play|pause|tick T|speed X]  animation clock\n"
+        "  render states PATH NAME [PROP=VAL ...] [--vary P1,P2 | --vary P=a|b,...] [--cell PX]\n"
+        "         [--cols N] [--angle YAW,ELEV]   every blockstate configuration in one labelled\n"
+        "      grid; the reply maps cell numbers to states and flags states that draw nothing.\n"
+        "      Varies every property not fixed (max 256 states); --vary picks which, P=a|b sets\n"
+        "      the values (quote the |); multipart domains come from the conditions\n"
+        "  render ticks PATH [--from T --to T --step S] [--cell WxH] [--cols N]\n"
+        "                                    the view at many ticks, labelled, in one sheet\n"
+        "  render gif PATH [W H] [--from T --to T --step S]   the view as a looping GIF\n"
         "  camera [pos X Y Z | rot YAW PITCH [ROLL] | set X Y Z YAW PITCH [ROLL] |\n"
         "         move DX DY DZ | lookat X Y Z | orbit YAW ELEV DIST | fov DEG | frame [YAW ELEV]]\n"
         "  (orbit: aim at the target from DIST; YAW 0 = from the south, ELEV > 0 = from above.\n"
@@ -4035,6 +5227,14 @@ static void usage(FILE *f) {
         "  texture quantize ID N [--palette-from TEX]   N colours (median cut), or N picked\n"
         "                                    from another texture's colours\n"
         "\n"
+        "Check (the strict pass before handing over):\n"
+        "  check [NS ...] [--vanilla]        every project model, blockstate, item, texture and\n"
+        "      .mcmeta the way the game reads them: parse errors, missing parents/models/textures,\n"
+        "      textures outside the block/item atlases, undefined #slots, bad ranges/rotations/\n"
+        "      directions, unknown or ignored keys (\"shade\"), uvs past the texture edge, blockstate\n"
+        "      combinations without a variant, missing items/ files and lang names, bad animation\n"
+        "      frames; notes unused textures and models. Vanilla checks clean (--vanilla).\n"
+        "\n"
         "Models:\n"
         "  model presets [FILTER]            vanilla templates (parents) + variables they need\n"
         "  model list [FILTER] | block list [FILTER] | block get NAME\n"
@@ -4057,6 +5257,9 @@ static void usage(FILE *f) {
         "  texture delete ID                 remove the project file + .mcmeta\n"
         "  texture anim ID                   print .mcmeta;  texture anim ID - < mcmeta.json\n"
         "  texture anim ID frametime=N interpolate=true frames=0,1,2:10 (index[:ticks]) | none\n"
+        "  texture timeline ID PATH [--ticks N]   which frame shows when, brightness over time,\n"
+        "      share of time per frame, and whether brightness jumps read as a regular blink or\n"
+        "      an irregular flicker (default: 3 cycles, at least 10 s)\n"
         "\n"
         "Export:\n"
         "  export MODEL_ID [DIR] [--like VANILLA_BLOCK] [--name BLOCK]\n"

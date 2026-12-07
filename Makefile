@@ -6,7 +6,7 @@ ifeq ($(SDL_LIBS),)
   SDL_CFLAGS := -DCUBE_NO_SDL
 endif
 
-cube: cube.c util.c util.h brief.h
+cube: cube.c util.c util.h brief.h font.h
 	$(CC) $(CFLAGS) $(SDL_CFLAGS) -o $@ cube.c util.c $(SDL_LIBS) -lz -lm
 
 # BRIEF.md is compiled in: `cube brief` prints it

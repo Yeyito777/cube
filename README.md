@@ -11,7 +11,11 @@ second, and writing only to your project. On top of viewing and editing it can:
   textures;
 - build multi-block scenes (your blocks next to vanilla ones) with hidden faces culled and
   approximate in-game lighting: sky and block light, smooth lighting, ambient occlusion;
-- render any view to PNG;
+- render any view to PNG, every blockstate configuration to one labelled sheet, and
+  animations to tick sheets, GIFs and brightness timelines (regular blink or flicker?);
+- check a whole project strictly, the way the game loads it (missing models and
+  textures, textures outside the atlases, undefined texture slots, states without a
+  variant, ignored keys, bad animation frames); vanilla 26.3 checks clean;
 - lint texel density (16 texture pixels per block on every face) and texture style
   against the 1,229 vanilla 16x16 block textures;
 - resize and quantize textures, export blockstate families, and turn a scene into
