@@ -18,6 +18,15 @@ second, and writing only to your project. On top of viewing and editing it can:
   variant, ignored keys, bad animation frames); vanilla 26.3 checks clean;
 - lint texel density (16 texture pixels per block on every face) and texture style
   against the 1,229 vanilla 16x16 block textures;
+- make items: 16x16 textured items or 3D models, with display presets for how they are
+  held (handheld tools, bow, crossbow, trident, spyglass, block, pistol, rifle, ...), a
+  sprite in the inventory and a 3D model in the hand, and every block's item chosen
+  explicitly (block model or sprite);
+- render an item everywhere players see it: first person with the hotbar, third person
+  on a player, inventory slots, the ground, an item frame, the head. Checked against the
+  26.3 game: first person, inventory, frame, ground and third person match it;
+- lint item sprites against vanilla's 823 (outline, light direction, colours, alpha) and
+  show any texture's palette as ramps to borrow;
 - resize and quantize textures, export blockstate families, and turn a scene into
   in-game `/setblock` commands.
 

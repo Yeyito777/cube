@@ -54,6 +54,7 @@ static V3 vsub(V3 a, V3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
 static V3 vadd(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
 static V3 vscale(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
 static V3 vcross(V3 a, V3 b) { return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+static V3 vnorm(V3 a) { float l = sqrtf(a.x * a.x + a.y * a.y + a.z * a.z); return l > 1e-12f ? v3(a.x / l, a.y / l, a.z / l) : a; }
 static float vlen(V3 a) { return sqrtf(a.x * a.x + a.y * a.y + a.z * a.z); }
 static float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static float rad(float d) { return d * (float)M_PI / 180.0f; }
@@ -418,6 +419,7 @@ typedef struct {
     int elem, dir;  /* element index / face direction in its model */
     int model;      /* index into built_models */
     float light[4]; /* per-vertex brightness from the light simulation (1 when off) */
+    uint32_t tcol;  /* item tint colour (0xff000000 | rgb) when set; else the global tint */
 } Quad;
 
 static Quad *quads;
@@ -513,6 +515,7 @@ static void add_quad(const V3 c[4], const float uv[4], int uvrot, Tex *tex, int 
     }
     q->tex = tex;
     q->tint = tint;
+    q->tcol = 0;
     q->shaded = shaded;
     q->shade_dir = fixed_shade;
     q->ext[0] = B.ext[0]; q->ext[1] = B.ext[1];
@@ -639,10 +642,12 @@ static void build_generated(const RModel *m, Xform xf) {
         B.ext[0] = B.ext[1] = 16; B.span[0] = B.span[1] = 16;
         B.dir = D_SOUTH;
         face_corners(D_SOUTH, f, to, c);
-        add_quad(c, uv, 0, t, 0, 1, -1, &xf);
+        add_quad(c, uv, 0, t, layer + 1, 1, -1, &xf);
+        quads[nquad - 1].tcol = 0xffffffffu; /* layer N takes tint N; white unless an item supplies it */
         B.dir = D_NORTH;
         face_corners(D_NORTH, f, to, c);
-        add_quad(c, uvb, 0, t, 0, 1, -1, &xf);
+        add_quad(c, uvb, 0, t, layer + 1, 1, -1, &xf);
+        quads[nquad - 1].tcol = 0xffffffffu;
         B.lint = 0;
         /* 1-texel side walls along transparent edges, like the game's extrusion */
         TexFrame fr = tex_frame(t, 0);
@@ -659,7 +664,8 @@ static void build_generated(const RModel *m, Xform xf) {
                 for (int s = 0; s < 4; s++) {
                     if (OPA(x + dx[s], y + dy[s])) continue;
                     face_corners(dd[s], bf, bt, c);
-                    add_quad(c, puv, 0, t, 0, 1, -1, &xf);
+                    add_quad(c, puv, 0, t, layer + 1, 1, -1, &xf);
+                    quads[nquad - 1].tcol = 0xffffffffu;
                 }
             }
 #undef OPA
@@ -756,7 +762,7 @@ static void build_model(const char *id, float vx, float vy) {
             B.cull = -1;
             if (cf) for (int k = 0; k < 6; k++) if (!strcmp(cf, DIRN[k])) B.cull = dir_after_variant(k, x.vx, x.vy);
             if (is_full) { full_faces++; if (!tex_opaque(tex)) full_opaque = 0; }
-            add_quad(c, uv, (int)jnum(jget(fc, "rotation"), 0), tex, jget(fc, "tintindex") != NULL, shaded, fixed, &x);
+            add_quad(c, uv, (int)jnum(jget(fc, "rotation"), 0), tex, jget(fc, "tintindex") ? (int)jnum(jget(fc, "tintindex"), 0) + 1 : 0, shaded, fixed, &x);
         }
         if (is_full && full_faces == 6 && full_opaque) full_opaque_hit = 1;
     }
@@ -893,14 +899,16 @@ static int build_block(const char *name, const Prop *p, int np, Str *chosen) {
 
 /* ------------------------------------------------------------------ scene */
 
-typedef enum { SHOW_MODEL, SHOW_BLOCK, SHOW_SCENE } ShowKind;
+typedef enum { SHOW_MODEL, SHOW_BLOCK, SHOW_SCENE, SHOW_ITEM } ShowKind;
 static struct {
     ShowKind kind;
     char id[600];
     Prop props[32];
     int nprops;
     float vx, vy;
+    int ictx; /* SHOW_ITEM: display context, -1 = the model alone */
 } show;
+static void item_build(void);
 
 /* scene placements: blocks (via blockstate) or models at integer block positions */
 typedef struct {
@@ -1000,6 +1008,9 @@ static void scene_rebuild(void) {
         float ex = (float)(mx[0] - mn[0]), ey = (float)(mx[1] - mn[1]), ez = (float)(mx[2] - mn[2]);
         S.extent = fmaxf(1, fmaxf(ex, fmaxf(ey, ez)) + 1);
         snprintf(scene_desc, sizeof scene_desc, "scene, %d placement%s", nplaces, nplaces == 1 ? "" : "s");
+    } else if (show.kind == SHOW_ITEM) {
+        B.place = 0;
+        item_build();
     } else {
         B.place = 0;
         full_opaque_hit = 0;
@@ -1072,7 +1083,7 @@ static void flood(unsigned char *lv) {
 
 static void relight(void) {
     for (int i = 0; i < nquad; i++) for (int k = 0; k < 4; k++) quads[i].light[k] = 1;
-    if (!L.on) return;
+    if (!L.on || show.kind == SHOW_ITEM) return; /* item views light themselves */
     /* cells: scene placements, or the single shown block at 0,0,0 */
     int mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};
     int nc = show.kind == SHOW_SCENE ? nplaces : 1;
@@ -1337,7 +1348,7 @@ static void render(Target *t, double tick) {
             qp.fr = tex_frame(q->tex, tick);
             qp.fw = q->tex->fw; qp.fh = q->tex->fh;
             qp.shade = (S.shading && q->shaded) ? q->shade : 1.0f;
-            qp.tint = S.tint; qp.use_tint = q->tint;
+            qp.tint = q->tcol ? q->tcol & 0xffffff : S.tint; qp.use_tint = q->tint != 0;
             qp.cutout = 0;
             CV in[4], out[8];
             for (int k = 0; k < 4; k++) {
@@ -1353,7 +1364,7 @@ static void render(Target *t, double tick) {
     }
     free(ord);
 
-    if (S.grid) {
+    if (S.grid && !(show.kind == SHOW_ITEM && show.ictx >= 0)) {
         int E = (int)ceilf(S.extent * 0.5f) + 9;
         int ox = (int)floorf(S.target.x + 0.5f), oz = (int)floorf(S.target.z + 0.5f);
         float FLOOR = S.floor_y;
@@ -1567,6 +1578,598 @@ static void cmd_camera(Reply *r, char **a, int n) {
     cam_report(r);
 }
 
+/* ------------------------------------------------------------------ items
+   Item display contexts, rendered with the game's own transforms (26.3 sources):
+   ItemTransform.apply, FirstPersonHandsAndItemsRenderer, ItemInHandLayer +
+   HumanoidModel (ITEM arm pose) + AvatarRenderer, ItemEntityRenderer,
+   ItemFrameRenderer, CustomHeadLayer, GuiItemAtlas. Items are lit by the two
+   entity lights (light.glsl), never by block face shading; each face uses its
+   nearest cardinal normal (BakedQuad.direction). */
+
+typedef struct { float m[4][4]; } M4;
+static M4 m4_id(void) { M4 r; memset(&r, 0, sizeof r); for (int i = 0; i < 4; i++) r.m[i][i] = 1; return r; }
+static M4 m4_mul(M4 a, M4 b) {
+    M4 r;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) { float s = 0; for (int k = 0; k < 4; k++) s += a.m[i][k] * b.m[k][j]; r.m[i][j] = s; }
+    return r;
+}
+static void pose_t(M4 *p, float x, float y, float z) { M4 t = m4_id(); t.m[0][3] = x; t.m[1][3] = y; t.m[2][3] = z; *p = m4_mul(*p, t); }
+static void pose_s(M4 *p, float x, float y, float z) { M4 t = m4_id(); t.m[0][0] = x; t.m[1][1] = y; t.m[2][2] = z; *p = m4_mul(*p, t); }
+static void pose_r(M4 *p, int axis, float radians) {
+    float c = cosf(radians), s = sinf(radians);
+    M4 t = m4_id();
+    if (axis == 0) { t.m[1][1] = c; t.m[1][2] = -s; t.m[2][1] = s; t.m[2][2] = c; }
+    else if (axis == 1) { t.m[0][0] = c; t.m[0][2] = s; t.m[2][0] = -s; t.m[2][2] = c; }
+    else { t.m[0][0] = c; t.m[0][1] = -s; t.m[1][0] = s; t.m[1][1] = c; }
+    *p = m4_mul(*p, t);
+}
+static void pose_rd(M4 *p, int axis, float deg) { pose_r(p, axis, rad(deg)); }
+static V3 m4_pt(const M4 *m, V3 p) {
+    return v3(m->m[0][0] * p.x + m->m[0][1] * p.y + m->m[0][2] * p.z + m->m[0][3],
+              m->m[1][0] * p.x + m->m[1][1] * p.y + m->m[1][2] * p.z + m->m[1][3],
+              m->m[2][0] * p.x + m->m[2][1] * p.y + m->m[2][2] * p.z + m->m[2][3]);
+}
+static V3 m4_nrm(const M4 *m, V3 n) { /* inverse transpose of the 3x3 part, like PoseStack's normal matrix */
+    float a = m->m[0][0], b = m->m[0][1], c = m->m[0][2], d = m->m[1][0], e = m->m[1][1], f = m->m[1][2], g = m->m[2][0], h = m->m[2][1], i = m->m[2][2];
+    float C00 = e * i - f * h, C01 = -(d * i - f * g), C02 = d * h - e * g;
+    float C10 = -(b * i - c * h), C11 = a * i - c * g, C12 = -(a * h - b * g);
+    float C20 = b * f - c * e, C21 = -(a * f - c * d), C22 = a * e - b * d;
+    float det = a * C00 + b * C01 + c * C02;
+    V3 r = v3(C00 * n.x + C01 * n.y + C02 * n.z, C10 * n.x + C11 * n.y + C12 * n.z, C20 * n.x + C21 * n.y + C22 * n.z);
+    if (det < 0) r = vscale(r, -1);
+    float l = vlen(r);
+    return l > 1e-9f ? vscale(r, 1 / l) : v3(0, 1, 0);
+}
+
+enum { CX_GUI, CX_FPR, CX_FPL, CX_TPR, CX_TPL, CX_GROUND, CX_FIXED, CX_HEAD, CX_SHELF, NCX };
+static const char *CTXN[NCX] = {"gui", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand",
+                                "ground", "fixed", "head", "on_shelf"};
+static int cx_left(int c) { return c == CX_FPL || c == CX_TPL; }
+static int cx_parse(const char *s) {
+    static const struct { const char *a; int c; } AL[] = {{"firstperson", CX_FPR}, {"fp", CX_FPR}, {"thirdperson", CX_TPR}, {"tp", CX_TPR},
+                                                          {"frame", CX_FIXED}, {"inventory", CX_GUI}, {"shelf", CX_SHELF}, {NULL, 0}};
+    for (int i = 0; i < NCX; i++) if (!strcmp(s, CTXN[i])) return i;
+    for (int i = 0; AL[i].a; i++) if (!strcmp(s, AL[i].a)) return AL[i].c;
+    return -1;
+}
+
+/* the item's lights: LEVEL (world space, held/dropped/framed items) and the two GUI setups
+   (Lighting: ITEMS_FLAT for gui_light front, ITEMS_3D for side), expressed in cube's
+   y-up GUI space (the game's GUI pose flips y) */
+static V3 LV0, LV1, GF0, GF1, G30, G31;
+static void item_lights_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    V3 l0 = vnorm(v3(0.2f, 1, -0.7f)), l1 = vnorm(v3(-0.2f, 1, 0.7f));
+    LV0 = l0; LV1 = l1;
+    M4 f = m4_id();
+    pose_r(&f, 1, (float)(-M_PI / 8)); pose_r(&f, 0, (float)(M_PI * 3 / 4));
+    M4 t = m4_id();
+    pose_s(&t, 1, -1, 1);
+    pose_r(&t, 1, 1.0821041f); pose_r(&t, 0, 3.2375858f);
+    pose_r(&t, 1, (float)(-M_PI / 8)); pose_r(&t, 0, (float)(M_PI * 3 / 4));
+    V3 a = m4_nrm(&f, l0), b = m4_nrm(&f, l1), c = m4_pt(&t, l0), d = m4_pt(&t, l1);
+    (void)a; (void)b;
+    GF0 = m4_pt(&f, l0); GF1 = m4_pt(&f, l1);
+    G30 = vnorm(c); G31 = vnorm(d);
+    GF0.y = -GF0.y; GF1.y = -GF1.y; G30.y = -G30.y; G31.y = -G31.y;
+}
+static float item_light(V3 n, V3 l0, V3 l1) {
+    float a = dot(l0, n), b = dot(l1, n);
+    if (a < 0) a = 0;
+    if (b < 0) b = 0;
+    float v = (a + b) * 0.6f + 0.4f;
+    return v > 1 ? 1 : v;
+}
+
+/* apply a pose to quads [from, nquad); lit: shade them like items/entities with l0/l1 */
+static void xform_quads(int from, int to, const M4 *m, int lit, V3 l0, V3 l1) {
+    for (int i = from; i < to; i++) {
+        Quad *q = &quads[i];
+        V3 n = vcross(vsub(q->p[3], q->p[0]), vsub(q->p[1], q->p[0]));
+        float an = vlen(n);
+        V3 s = v3(0, 1, 0);
+        if (an > 1e-9f) {
+            n = vscale(n, 1 / an);
+            float ax = fabsf(n.x), ay = fabsf(n.y), az = fabsf(n.z);
+            s = ay >= ax && ay >= az ? v3(0, n.y > 0 ? 1 : -1, 0) : az >= ax ? v3(0, 0, n.z > 0 ? 1 : -1) : v3(n.x > 0 ? 1 : -1, 0, 0);
+        }
+        for (int k = 0; k < 4; k++) q->p[k] = m4_pt(m, q->p[k]);
+        if (lit) {
+            q->shade = item_light(m4_nrm(m, s), l0, l1);
+            q->shaded = 1;
+            q->shade_dir = -1;
+        }
+        q->lint = 0;
+    }
+}
+
+/* one textured quad in world space; v[] in the game's ModelPart order (CCW), uv 0..1 */
+static void push_quad_ccw(const V3 v[4], const float uv[4][2], Tex *t, float shade) {
+    if (nquad == capquad) { capquad = capquad ? capquad * 2 : 256; quads = realloc(quads, sizeof(Quad) * capquad); }
+    Quad *q = &quads[nquad++];
+    memset(q, 0, sizeof *q);
+    static const int ord[4] = {0, 3, 2, 1}; /* cube's winding is the reverse */
+    for (int k = 0; k < 4; k++) { q->p[k] = v[ord[k]]; q->uv[k][0] = uv[ord[k]][0]; q->uv[k][1] = uv[ord[k]][1]; }
+    q->tex = t; q->shade = shade; q->shaded = 1; q->shade_dir = -1;
+    q->cull = -1; q->place = -1; q->model = -1;
+    for (int k = 0; k < 4; k++) q->light[k] = 1;
+}
+
+/* ModelPart.Cube: box at pixel coords, texture offset u,v on a tw x th sheet */
+static void push_box(const M4 *pose, Tex *t, float tw, float th, int u, int v, float x, float y, float z, float w, float h, float d,
+                     float grow, V3 l0, V3 l1) {
+    float x0 = x - grow, y0 = y - grow, z0 = z - grow, x1 = x + w + grow, y1 = y + h + grow, z1 = z + d + grow;
+    V3 T0 = v3(x0, y0, z0), T1 = v3(x1, y0, z0), T2 = v3(x1, y1, z0), T3 = v3(x0, y1, z0);
+    V3 L0 = v3(x0, y0, z1), L1 = v3(x1, y0, z1), L2 = v3(x1, y1, z1), L3 = v3(x0, y1, z1);
+    float u0 = u, u1 = u + d, u2 = u + d + w, u22 = u + d + w + w, u3 = u + d + w + d, u4 = u + d + w + d + w;
+    float v0 = v, v1 = v + d, v2 = v + d + h;
+    struct { V3 p[4]; float a, b, c, e; V3 n; } F[6] = {
+        {{L1, L0, T0, T1}, u1, v0, u2, v1, {0, -1, 0}}, {{T2, T3, L3, L2}, u2, v1, u22, v0, {0, 1, 0}},
+        {{T0, L0, L3, T3}, u0, v1, u1, v2, {-1, 0, 0}}, {{T1, T0, T3, T2}, u1, v1, u2, v2, {0, 0, -1}},
+        {{L1, T1, T2, L2}, u2, v1, u3, v2, {1, 0, 0}}, {{L0, L1, L2, L3}, u3, v1, u4, v2, {0, 0, 1}}};
+    for (int f = 0; f < 6; f++) {
+        V3 p[4];
+        for (int k = 0; k < 4; k++) p[k] = m4_pt(pose, vscale(F[f].p[k], 1.0f / 16));
+        float uv[4][2] = {{F[f].c / tw, F[f].b / th}, {F[f].a / tw, F[f].b / th}, {F[f].a / tw, F[f].e / th}, {F[f].c / tw, F[f].e / th}};
+        push_quad_ccw(p, uv, t, item_light(m4_nrm(pose, F[f].n), l0, l1));
+    }
+}
+
+/* the player (wide arms, Steve) standing at the pose's origin; arm poses in radians */
+typedef struct { float rx, rz; } ArmPose;
+static M4 player_root(V3 at, float body_rot_deg) {
+    M4 p = m4_id();
+    pose_t(&p, at.x, at.y, at.z);
+    pose_rd(&p, 1, 180 - body_rot_deg);
+    pose_s(&p, -1, -1, 1);
+    pose_s(&p, 0.9375f, 0.9375f, 0.9375f);
+    pose_t(&p, 0, -1.501f, 0);
+    return p;
+}
+static M4 player_part(M4 root, float px, float py, float pz, float rx, float ry, float rz) {
+    pose_t(&root, px / 16, py / 16, pz / 16);
+    if (rx || ry || rz) { pose_r(&root, 2, rz); pose_r(&root, 1, ry); pose_r(&root, 0, rx); }
+    return root;
+}
+static void push_player(M4 root, ArmPose ra, ArmPose la) {
+    Tex *t = tex_get("minecraft:entity/player/wide/steve");
+    if (!t->src) { note("steve skin missing (re-run cube assets fetch)"); return; }
+    M4 head = player_part(root, 0, 0, 0, 0, 0, 0), body = head;
+    M4 rarm = player_part(root, -5, 2, 0, ra.rx, 0, ra.rz), larm = player_part(root, 5, 2, 0, la.rx, 0, la.rz);
+    M4 rleg = player_part(root, -1.9f, 12, 0, 0, 0, 0), lleg = player_part(root, 1.9f, 12, 0, 0, 0, 0);
+    push_box(&head, t, 64, 64, 0, 0, -4, -8, -4, 8, 8, 8, 0, LV0, LV1);
+    push_box(&head, t, 64, 64, 32, 0, -4, -8, -4, 8, 8, 8, 0.5f, LV0, LV1);
+    push_box(&body, t, 64, 64, 16, 16, -4, 0, -2, 8, 12, 4, 0, LV0, LV1);
+    push_box(&body, t, 64, 64, 16, 32, -4, 0, -2, 8, 12, 4, 0.25f, LV0, LV1);
+    push_box(&rarm, t, 64, 64, 40, 16, -3, -2, -2, 4, 12, 4, 0, LV0, LV1);
+    push_box(&rarm, t, 64, 64, 40, 32, -3, -2, -2, 4, 12, 4, 0.25f, LV0, LV1);
+    push_box(&larm, t, 64, 64, 32, 48, -1, -2, -2, 4, 12, 4, 0, LV0, LV1);
+    push_box(&larm, t, 64, 64, 48, 48, -1, -2, -2, 4, 12, 4, 0.25f, LV0, LV1);
+    push_box(&rleg, t, 64, 64, 0, 16, -2, 0, -2, 4, 12, 4, 0, LV0, LV1);
+    push_box(&rleg, t, 64, 64, 0, 32, -2, 0, -2, 4, 12, 4, 0.25f, LV0, LV1);
+    push_box(&lleg, t, 64, 64, 16, 48, -2, 0, -2, 4, 12, 4, 0, LV0, LV1);
+    push_box(&lleg, t, 64, 64, 0, 48, -2, 0, -2, 4, 12, 4, 0.25f, LV0, LV1);
+}
+
+/* display transforms: the first model up the parent chain that has the slot; a model
+   without a lefthand slot uses its righthand one (ItemTransforms deserializer) */
+typedef struct { float r[3], t[3], s[3]; int set; char from[300]; } DT;
+static int dt_parse(const J *d, DT *o) {
+    for (int k = 0; k < 3; k++) { o->r[k] = 0; o->t[k] = 0; o->s[k] = 1; }
+    J *r = jget(d, "rotation"), *t = jget(d, "translation"), *s = jget(d, "scale");
+    for (int k = 0; k < 3; k++) {
+        if (r && r->t == J_ARR && r->n == 3) o->r[k] = (float)jnum(r->items[k], 0);
+        if (t && t->t == J_ARR && t->n == 3) { float v = (float)jnum(t->items[k], 0) * 0.0625f; o->t[k] = v < -5 ? -5 : v > 5 ? 5 : v; }
+        if (s && s->t == J_ARR && s->n == 3) { float v = (float)jnum(s->items[k], 1); o->s[k] = v < -4 ? -4 : v > 4 ? 4 : v; }
+    }
+    o->set = 1;
+    return 0;
+}
+static int dt_find(const char *mid, int cx, DT *o) {
+    memset(o, 0, sizeof *o);
+    for (int k = 0; k < 3; k++) o->s[k] = 1;
+    char cur[600];
+    snprintf(cur, sizeof cur, "%s", mid);
+    for (int guard = 0; guard < 64; guard++) {
+        RId r;
+        char p[PATH_MAX], e[200];
+        if (!strncmp(cur, "builtin/", 8) || !strncmp(cur, "minecraft:builtin/", 18)) return 0;
+        if (rid_parse(cur, &r, "block") || !res_find("models", &r, ".json", p, sizeof p, NULL)) return 0;
+        J *j = json_load(p, e, sizeof e);
+        if (!j) return 0;
+        J *ds = jget(j, "display"), *d = jget(ds, CTXN[cx]);
+        if (!d && cx_left(cx)) d = jget(ds, CTXN[cx == CX_FPL ? CX_FPR : CX_TPR]);
+        if (d && d->t == J_OBJ) {
+            dt_parse(d, o);
+            rid_str(&r, o->from, sizeof o->from);
+            json_free(j);
+            return 1;
+        }
+        const char *par = jstr(jget(j, "parent"));
+        if (!par) { json_free(j); return 0; }
+        snprintf(cur, sizeof cur, "%s", par);
+        json_free(j);
+    }
+    return 0;
+}
+static void pose_dt(M4 *p, const DT *d, int left) {
+    if (!d->set) return; /* NO_TRANSFORM: only the final -0.5 (cube's quads are centred already) */
+    pose_t(p, left ? -d->t[0] : d->t[0], d->t[1], d->t[2]);
+    pose_rd(p, 0, d->r[0]);
+    pose_rd(p, 1, left ? -d->r[1] : d->r[1]);
+    pose_rd(p, 2, left ? -d->r[2] : d->r[2]);
+    pose_s(p, d->s[0], d->s[1], d->s[2]);
+}
+static int gui_light_front(const char *mid) {
+    char cur[600];
+    snprintf(cur, sizeof cur, "%s", mid);
+    for (int guard = 0; guard < 64; guard++) {
+        RId r;
+        char p[PATH_MAX], e[200];
+        if (!strncmp(cur, "builtin/", 8) || !strncmp(cur, "minecraft:builtin/", 18)) return 1;
+        if (rid_parse(cur, &r, "block") || !res_find("models", &r, ".json", p, sizeof p, NULL)) return 0;
+        J *j = json_load(p, e, sizeof e);
+        if (!j) return 0;
+        const char *gl = jstr(jget(j, "gui_light")), *par = jstr(jget(j, "parent"));
+        if (gl) { int f = !strcmp(gl, "front"); json_free(j); return f; }
+        if (!par) { json_free(j); return 0; }
+        snprintf(cur, sizeof cur, "%s", par);
+        json_free(j);
+    }
+    return 0;
+}
+
+/* item tint sources at their defaults (ItemTintSources); grass reads the colormap */
+static uint32_t rgb_codec(const J *v, uint32_t def) {
+    if (!v) return def;
+    if (v->t == J_NUM) return (uint32_t)(long long)v->num & 0xffffff;
+    if (v->t == J_ARR && v->n == 3) {
+        uint32_t c = 0;
+        for (int k = 0; k < 3; k++) { double f = jnum(v->items[k], 0); c = c << 8 | (uint32_t)(f < 0 ? 0 : f > 1 ? 255 : f * 255 + 0.5); }
+        return c;
+    }
+    return def;
+}
+static uint32_t tint_source(const J *t) {
+    const char *ty = jstr(jget(t, "type"));
+    if (!ty) return 0xffffff;
+    if (!strncmp(ty, "minecraft:", 10)) ty += 10;
+    if (!strcmp(ty, "constant")) return rgb_codec(jget(t, "value"), 0xffffff);
+    if (!strcmp(ty, "grass")) {
+        double temp = jnum(jget(t, "temperature"), 0.5), down = jnum(jget(t, "downfall"), 1) * temp;
+        Tex *g = tex_get("minecraft:colormap/grass");
+        if (!g->src || g->w < 256 || g->h < 256) return 0x91bd59;
+        int x = (int)((1 - temp) * 255), y = (int)((1 - down) * 255);
+        return g->px[(size_t)y * g->w + x] & 0xffffff;
+    }
+    return rgb_codec(jget(t, "default"), 0xffffff); /* dye, potion, firework, team, custom_model_data */
+}
+/* one drawn layer: a baked model (or a special renderer with its base model for the
+   display transform), its tints and the item definition's composed "transformation" */
+typedef struct { char id[600]; int nt; uint32_t tc[16]; M4 local; int special; } ItemPart;
+static ItemPart iparts[32];
+static int niparts;
+
+static void quat_m4(const J *q, M4 *o) { /* [x,y,z,w] or {"angle": rad, "axis": [x,y,z]} */
+    double x = 0, y = 0, z = 0, w = 1;
+    if (q && q->t == J_ARR && q->n == 4) { x = jnum(q->items[0], 0); y = jnum(q->items[1], 0); z = jnum(q->items[2], 0); w = jnum(q->items[3], 1); }
+    else if (q && q->t == J_OBJ) {
+        J *ax = jget(q, "axis");
+        double an = jnum(jget(q, "angle"), 0), ax3[3] = {0, 0, 0};
+        for (int k = 0; ax && ax->t == J_ARR && ax->n == 3 && k < 3; k++) ax3[k] = jnum(ax->items[k], 0);
+        double l = sqrt(ax3[0] * ax3[0] + ax3[1] * ax3[1] + ax3[2] * ax3[2]);
+        if (l > 1e-12) { double sn = sin(an / 2) / l; x = ax3[0] * sn; y = ax3[1] * sn; z = ax3[2] * sn; w = cos(an / 2); }
+    }
+    double n = sqrt(x * x + y * y + z * z + w * w);
+    if (n < 1e-12) n = 1;
+    x /= n; y /= n; z /= n; w /= n;
+    *o = m4_id();
+    o->m[0][0] = (float)(1 - 2 * (y * y + z * z)); o->m[0][1] = (float)(2 * (x * y - z * w)); o->m[0][2] = (float)(2 * (x * z + y * w));
+    o->m[1][0] = (float)(2 * (x * y + z * w)); o->m[1][1] = (float)(1 - 2 * (x * x + z * z)); o->m[1][2] = (float)(2 * (y * z - x * w));
+    o->m[2][0] = (float)(2 * (x * z - y * w)); o->m[2][1] = (float)(2 * (y * z + x * w)); o->m[2][2] = (float)(1 - 2 * (x * x + y * y));
+}
+/* Transformation.EXTENDED_CODEC: 16 floats row-major, or translation . left . scale . right */
+static int xf_parse(const J *t, M4 *o) {
+    *o = m4_id();
+    if (!t) return 0;
+    if (t->t == J_ARR) {
+        if (t->n != 16) return -1;
+        for (int i = 0; i < 16; i++) o->m[i >> 2][i & 3] = (float)jnum(t->items[i], 0);
+        return 0;
+    }
+    if (t->t != J_OBJ) return -1;
+    J *tr = jget(t, "translation"), *sc = jget(t, "scale");
+    if (tr && tr->t == J_ARR && tr->n == 3) pose_t(o, (float)jnum(tr->items[0], 0), (float)jnum(tr->items[1], 0), (float)jnum(tr->items[2], 0));
+    M4 l, r;
+    quat_m4(jget(t, "left_rotation"), &l);
+    *o = m4_mul(*o, l);
+    if (sc && sc->t == J_ARR && sc->n == 3) pose_s(o, (float)jnum(sc->items[0], 1), (float)jnum(sc->items[1], 1), (float)jnum(sc->items[2], 1));
+    quat_m4(jget(t, "right_rotation"), &r);
+    *o = m4_mul(*o, r);
+    return 0;
+}
+static void ipart_add(const char *m, const J *ts, M4 local, int special) {
+    if (niparts >= 32) return;
+    ItemPart *ip = &iparts[niparts++];
+    snprintf(ip->id, sizeof ip->id, "%s", m);
+    ip->nt = 0;
+    for (int i = 0; ts && ts->t == J_ARR && i < ts->n && i < 16; i++) ip->tc[ip->nt++] = tint_source(ts->items[i]);
+    ip->local = local;
+    ip->special = special;
+}
+
+/* which models an item definition draws in a context */
+static void item_eval_x(const J *n, int cx, List *ids, int depth, M4 local);
+static void item_eval(const J *n, int cx, List *ids, int depth) { item_eval_x(n, cx, ids, depth, m4_id()); }
+static void item_eval_x(const J *n, int cx, List *ids, int depth, M4 local) {
+    if (!n || n->t != J_OBJ || depth > 16) return;
+    const char *ty = jstr(jget(n, "type"));
+    if (!ty) return;
+    if (!strncmp(ty, "minecraft:", 10)) ty += 10;
+    if (jget(n, "transformation")) {
+        M4 t;
+        if (xf_parse(jget(n, "transformation"), &t)) note("bad \"transformation\" (ignored)");
+        else local = m4_mul(local, t);
+    }
+#define item_eval(N, C, I, D) item_eval_x(N, C, I, D, local)
+    if (!strcmp(ty, "model")) {
+        const char *m = jstr(jget(n, "model"));
+        if (m) {
+            list_add(ids, m);
+            ipart_add(m, jget(n, "tints"), local, 0);
+        }
+    } else if (!strcmp(ty, "special")) {
+        const char *m = jstr(jget(n, "base")), *st = jstr(jget(jget(n, "model"), "type"));
+        if (st && !strncmp(st, "minecraft:", 10)) st += 10;
+        int tri = st && !strcmp(st, "trident");
+        if (!tri) note("%s is drawn by game code; cube shows only its base model", st ? st : "a special model");
+        if (m) { list_add(ids, m); ipart_add(m, NULL, local, tri ? 1 : 2); }
+    } else if (!strcmp(ty, "composite")) {
+        J *ms = jget(n, "models");
+        for (int i = 0; ms && ms->t == J_ARR && i < ms->n; i++) item_eval(ms->items[i], cx, ids, depth + 1);
+    } else if (!strcmp(ty, "condition")) {
+        note("condition %s: showing on_false", jstr(jget(n, "property")) ? jstr(jget(n, "property")) : "?");
+        item_eval(jget(n, "on_false"), cx, ids, depth + 1);
+    } else if (!strcmp(ty, "select")) {
+        const char *prop = jstr(jget(n, "property"));
+        if (prop && !strncmp(prop, "minecraft:", 10)) prop += 10;
+        J *cs = jget(n, "cases");
+        if (prop && !strcmp(prop, "display_context")) {
+            for (int i = 0; cs && cs->t == J_ARR && i < cs->n; i++) {
+                J *w = jget(cs->items[i], "when");
+                int hit = 0;
+                if (w && w->t == J_STR) hit = !strcmp(w->str, CTXN[cx]);
+                for (int k = 0; w && w->t == J_ARR && k < w->n && !hit; k++) hit = jstr(w->items[k]) && !strcmp(jstr(w->items[k]), CTXN[cx]);
+                if (hit) { item_eval(jget(cs->items[i], "model"), cx, ids, depth + 1); return; }
+            }
+            item_eval(jget(n, "fallback"), cx, ids, depth + 1);
+        } else {
+            note("select on %s: showing the %s", prop ? prop : "?", jget(n, "fallback") ? "fallback" : "first case");
+            if (jget(n, "fallback")) item_eval(jget(n, "fallback"), cx, ids, depth + 1);
+            else if (cs && cs->t == J_ARR && cs->n) item_eval(jget(cs->items[0], "model"), cx, ids, depth + 1);
+        }
+    } else if (!strcmp(ty, "range_dispatch")) {
+        J *es = jget(n, "entries");
+        note("range_dispatch on %s: showing the %s", jstr(jget(n, "property")) ? jstr(jget(n, "property")) : "?", jget(n, "fallback") ? "fallback" : "first entry");
+        if (jget(n, "fallback")) item_eval(jget(n, "fallback"), cx, ids, depth + 1);
+        else if (es && es->t == J_ARR && es->n) item_eval(jget(es->items[0], "model"), cx, ids, depth + 1);
+    } else if (strcmp(ty, "empty") && strcmp(ty, "bundle/selected_item"))
+        note("unknown item model type %s", ty);
+#undef item_eval
+}
+/* returns 1 when items/NAME.json exists */
+static int item_models(const char *name, int cx, List *ids) {
+    niparts = 0;
+    RId rid;
+    char path[PATH_MAX], e[200];
+    if (rid_parse(name, &rid, NULL)) return 0;
+    if (res_find("items", &rid, ".json", path, sizeof path, &scene_watch)) {
+        J *it = json_load(path, e, sizeof e);
+        if (!it) { note("items/%s.json: %s", rid.path, e); return 1; }
+        item_eval(jget(it, "model"), cx, ids, 0);
+        json_free(it);
+        return 1;
+    }
+    char m[700];
+    snprintf(m, sizeof m, "%s:item/%s", rid.ns, rid.path);
+    list_add(ids, m);
+    ipart_add(m, NULL, m4_id(), 0);
+    note("no items/%s.json; showing %s", rid.path, m);
+    return 0;
+}
+
+static Camera item_cam;
+static int item_gui_front; /* last built GUI item used front light */
+
+/* superflat grass out to the horizon: tinted grass tops at y 0.5 (blocks at y 0) */
+static void floor_plane(int r) {
+    Tex *t = tex_get("minecraft:block/grass_block_top");
+    static const float uv[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    for (int x = -r; x <= r; x++)
+        for (int z = -r; z <= r; z++) {
+            V3 v[4] = {v3(x - 0.5f, 0.5f, z - 0.5f), v3(x - 0.5f, 0.5f, z + 0.5f), v3(x + 0.5f, 0.5f, z + 0.5f), v3(x + 0.5f, 0.5f, z - 0.5f)};
+            push_quad_ccw(v, uv, t, 1);
+            quads[nquad - 1].tint = 1;
+        }
+}
+
+/* the vanilla trident (TridentModel), drawn by its special renderer; pose in model pixels */
+static void push_trident(const M4 *pose, V3 l0, V3 l1) {
+    Tex *t = tex_get("minecraft:entity/trident/trident");
+    if (!t->src) { note("trident texture missing (re-run cube assets fetch)"); return; }
+    push_box(pose, t, 32, 32, 0, 6, -0.5f, 2, -0.5f, 1, 25, 1, 0, l0, l1);
+    push_box(pose, t, 32, 32, 4, 0, -1.5f, 0, -0.5f, 3, 2, 1, 0, l0, l1);
+    push_box(pose, t, 32, 32, 4, 3, -2.5f, -3, -0.5f, 1, 4, 1, 0, l0, l1);
+    push_box(pose, t, 32, 32, 0, 0, -0.5f, -4, -0.5f, 1, 4, 1, 0, l0, l1);
+    push_box(pose, t, 32, 32, 4, 3, 1.5f, -3, -0.5f, 1, 4, 1, 0, l0, l1);
+}
+
+/* every layer posed by its own model's display transform (ItemStackRenderState layers) */
+static void item_parts(int cx, M4 base, V3 l0, V3 l1, int *from, int *to) {
+    int left = cx_left(cx);
+    *from = nquad;
+    for (int i = 0; i < niparts; i++) {
+        ItemPart *ip = &iparts[i];
+        DT dt;
+        if (!dt_find(ip->id, cx, &dt)) memset(&dt, 0, sizeof dt);
+        M4 m = base;
+        pose_dt(&m, &dt, left);
+        if (ip->special == 1) {
+            pose_t(&m, -0.5f, -0.5f, -0.5f);
+            m = m4_mul(m, ip->local);
+            push_trident(&m, l0, l1);
+            continue;
+        }
+        int f0 = nquad;
+        build_model(ip->id, 0, 0);
+        /* tinted faces take the layer's tint list by tintindex; past its end they are white */
+        for (int q = f0; q < nquad; q++)
+            if (quads[q].tint) quads[q].tcol = 0xff000000u | (quads[q].tint - 1 < ip->nt ? ip->tc[quads[q].tint - 1] : 0xffffff);
+        pose_t(&m, -0.5f, -0.5f, -0.5f);
+        m = m4_mul(m, ip->local);
+        pose_t(&m, 0.5f, 0.5f, 0.5f); /* cube's model quads are centred */
+        xform_quads(f0, nquad, &m, 1, l0, l1);
+    }
+    *to = nquad;
+}
+static V3 quads_centre(int from, int to, float *miny) {
+    V3 lo = v3(1e9f, 1e9f, 1e9f), hi = v3(-1e9f, -1e9f, -1e9f);
+    for (int i = from; i < to; i++)
+        for (int k = 0; k < 4; k++) {
+            V3 p = quads[i].p[k];
+            lo = v3(fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z));
+            hi = v3(fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z));
+        }
+    if (from >= to) { if (miny) *miny = 0; return v3(0, 0, 0); }
+    if (miny) *miny = lo.y;
+    return vscale(vadd(lo, hi), 0.5f);
+}
+
+static void item_build(void) {
+    item_lights_init();
+    int cx = show.ictx;
+    List ids = {0};
+    item_models(show.id, cx < 0 ? CX_GUI : cx, &ids);
+    S.target = v3(0, 0, 0);
+    S.floor_y = -0.5f;
+    S.extent = 1;
+    if (cx < 0) { /* the model alone, untransformed */
+        for (int i = 0; i < ids.n; i++) build_model(ids.v[i], 0, 0);
+        snprintf(scene_desc, sizeof scene_desc, "item %s (model view: %s%s)", show.id, ids.n ? ids.v[0] : "nothing", ids.n > 1 ? ", ..." : "");
+        list_free(&ids);
+        return;
+    }
+    int left = cx_left(cx);
+    DT dt;
+    int has = niparts ? dt_find(iparts[0].id, cx, &dt) : 0;
+    M4 p = m4_id();
+    V3 l0 = LV0, l1 = LV1;
+    Camera cam = {v3(0, 0, 0), 0, 0, 0, 70};
+    item_gui_front = niparts ? gui_light_front(iparts[0].id) : 1;
+    int from = nquad, to = nquad;
+    V3 c = v3(0, 0, 0);
+    if (cx == CX_GUI) {
+        if (item_gui_front) { l0 = GF0; l1 = GF1; } else { l0 = G30; l1 = G31; }
+        item_parts(cx, p, l0, l1, &from, &to);
+        cam.pos = v3(0, 0, 1000);
+        cam.fov = 2 * atanf(0.5f / 1000) * 180 / (float)M_PI;
+    } else if (cx == CX_FPR || cx == CX_FPL) {
+        V3 eye = v3(0, 0.5f + 1.62f, 0);
+        pose_t(&p, eye.x, eye.y, eye.z);
+        pose_t(&p, left ? -0.56f : 0.56f, -0.52f, -0.72f);
+        item_parts(cx, p, l0, l1, &from, &to);
+        cam.pos = eye;
+        c = quads_centre(from, to, NULL);
+    } else if (cx == CX_TPR || cx == CX_TPL || cx == CX_HEAD) {
+        M4 root = player_root(v3(0, 0.5f, 0), 0);
+        ArmPose ra = {0, 0.05f}, la = {0, -0.05f};
+        if (cx == CX_TPR) ra.rx = (float)(-M_PI / 10);
+        if (cx == CX_TPL) la.rx = (float)(-M_PI / 10);
+        if (cx == CX_HEAD) {
+            p = player_part(root, 0, 0, 0, 0, 0, 0);
+            pose_t(&p, 0, -0.25f, 0);
+            pose_rd(&p, 1, 180);
+            pose_s(&p, 0.625f, -0.625f, -0.625f);
+        } else {
+            ArmPose a = left ? la : ra;
+            p = player_part(root, left ? 5 : -5, 2, 0, a.rx, 0, a.rz);
+            pose_rd(&p, 0, -90);
+            pose_rd(&p, 1, 180);
+            pose_t(&p, (left ? -1 : 1) / 16.0f, 2 / 16.0f, -10 / 16.0f);
+        }
+        item_parts(cx, p, l0, l1, &from, &to);
+        push_player(root, ra, la);
+        c = m4_pt(&p, v3(0, 0, 0));
+        if (cx == CX_HEAD) { cam.pos = vadd(c, v3(1.1f, 0.35f, 1.6f)); cam_lookat(&cam, vadd(c, v3(0, -0.15f, 0))); }
+        else {
+            V3 look = v3(c.x * 0.5f, (c.y + 1.3f) * 0.5f, c.z * 0.5f);
+            cam.pos = vadd(look, v3(left ? 1.55f : -1.55f, 0.35f, 2.05f));
+            cam_lookat(&cam, look);
+        }
+        cam.fov = 60;
+    } else if (cx == CX_GROUND) {
+        /* posed by the display transform, then lifted so the lowest point rests 1/16 above
+           the ground plus the bob (ItemEntityRenderer; resting bob height 0.1) */
+        item_parts(cx, p, l0, l1, &from, &to);
+        float miny;
+        quads_centre(from, to, &miny);
+        M4 lift = m4_id();
+        pose_t(&lift, 0, 0.5f + 0.1f + (-miny + 0.0625f), 0);
+        xform_quads(from, to, &lift, 0, l0, l1);
+        p = lift;
+        c = quads_centre(from, to, NULL);
+        cam.pos = vadd(c, v3(0.75f, 0.55f, 1.05f));
+        cam_lookat(&cam, c);
+        cam.fov = 60;
+    } else if (cx == CX_FIXED || cx == CX_SHELF) {
+        /* a frame facing south on a wall at eye height; ON_SHELF is shown in a frame too */
+        pose_t(&p, 0, 2.0f, 0);
+        pose_rd(&p, 1, 180);
+        pose_t(&p, 0, 0, 0.4375f);
+        pose_s(&p, 0.5f, 0.5f, 0.5f);
+        item_parts(cx, p, l0, l1, &from, &to);
+        c = m4_pt(&p, v3(0, 0, 0));
+        cam.pos = v3(0.35f, 2.12f, 1.25f);
+        cam_lookat(&cam, v3(0, 2.0f, -0.44f));
+        cam.fov = 60;
+    }
+    /* surroundings */
+    if (cx != CX_GUI) {
+        floor_plane(64);
+        if (cx == CX_FIXED || cx == CX_SHELF) {
+            Str ch = {0};
+            sputn(&ch, "", 0);
+            for (int x = -1; x <= 1; x++)
+                for (int y = 1; y <= 2; y++) { B.off = v3(x * 16.0f, y * 16.0f, -16.0f); ch.len = 0; build_block("minecraft:oak_planks", NULL, 0, &ch); }
+            B.off = v3(0, 0, 0);
+            int ff = nquad;
+            build_model("minecraft:block/item_frame", 0, 0);
+            M4 fp = m4_id();
+            pose_t(&fp, 0, 2.0f, 0);
+            pose_rd(&fp, 1, 180);
+            xform_quads(ff, nquad, &fp, 0, l0, l1);
+            sfree(&ch);
+        }
+    }
+    (void)from; (void)to;
+    item_cam = cam;
+    S.target = c;
+    Str d = {0};
+    sappend(&d, "item %s, %s: ", show.id, CTXN[cx]);
+    for (int i = 0; i < ids.n; i++) sappend(&d, "%s%s", i ? " + " : "", ids.v[i]);
+    if (!ids.n) sappend(&d, "nothing");
+    if (niparts && iparts[0].special == 1) sappend(&d, " (trident renderer)");
+    if (has) sappend(&d, "; display from %s", dt.from);
+    else sappend(&d, "; no display transform (identity)");
+    if (cx == CX_GUI) sappend(&d, "; gui_light %s", item_gui_front ? "front" : "side");
+    snprintf(scene_desc, sizeof scene_desc, "%s", d.buf);
+    sfree(&d);
+    list_free(&ids);
+}
+
 static void show_report(Reply *r) {
     sappend(&r->line, "ok %s, %d quads", scene_desc, nquad);
     if (scene_note.len) sappend(&r->line, "; note: %s", scene_note.buf);
@@ -1574,9 +2177,14 @@ static void show_report(Reply *r) {
 
 static void cmd_show(Reply *r, char **a, int n) {
     if (n == 1) { show_report(r); return; }
-    char *x = take_opt(a, &n, "--x"), *y = take_opt(a, &n, "--y");
+    char *x = take_opt(a, &n, "--x"), *y = take_opt(a, &n, "--y"), *ctx = take_opt(a, &n, "--context");
+    int left = take_flag(a, &n, "--left");
     float vx = 0, vy = 0;
     if ((x && parse_f(x, &vx)) || (y && parse_f(y, &vy))) ERR("--x/--y take degrees");
+    int ictx = -1;
+    if (ctx && (ictx = cx_parse(ctx)) < 0) ERR("contexts: gui firstperson thirdperson ground fixed head (or the game's names, e.g. firstperson_lefthand)");
+    if (left && ictx == CX_FPR) ictx = CX_FPL;
+    if (left && ictx == CX_TPR) ictx = CX_TPL;
     if (n == 2 && !strcmp(a[1], "scene")) {
         show.kind = SHOW_SCENE;
         scene_rebuild();
@@ -1595,18 +2203,10 @@ static void cmd_show(Reply *r, char **a, int n) {
     } else if (!strcmp(a[1], "block") || !strcmp(a[1], "item")) {
         if (rid_parse(a[2], &rid, NULL)) ERR("bad id: %s", a[2]);
         if (!strcmp(a[1], "item")) {
-            /* items/NAME.json -> model; fall back to models/item/NAME */
-            char path[PATH_MAX], e[200], mid[600] = "";
-            if (res_find("items", &rid, ".json", path, sizeof path, NULL)) {
-                J *it = json_load(path, e, sizeof e);
-                J *m = jget(it, "model");
-                const char *mm = jstr(jget(m, "model"));
-                if (mm) snprintf(mid, sizeof mid, "%s", mm);
-                json_free(it);
-            }
-            if (!mid[0]) snprintf(mid, sizeof mid, "%s:item/%s", rid.ns, rid.path);
-            show.kind = SHOW_MODEL;
-            snprintf(show.id, sizeof show.id, "%s", mid);
+            if (n != 3) ERR("usage: show item NAME [--context CONTEXT] [--left]");
+            show.kind = SHOW_ITEM;
+            rid_str(&rid, show.id, sizeof show.id);
+            show.ictx = ictx;
             show.vx = show.vy = 0; show.nprops = 0;
         } else {
             show.kind = SHOW_BLOCK;
@@ -1631,7 +2231,8 @@ static void cmd_show(Reply *r, char **a, int n) {
         scene_rebuild();
         return;
     }
-    if (prev.kind == SHOW_SCENE) cam_frame(40, 30); /* the scene camera is far off for one block */
+    if (show.kind == SHOW_ITEM && show.ictx >= 0) S.cam = item_cam;
+    else if (prev.kind == SHOW_SCENE || (prev.kind == SHOW_ITEM && prev.ictx >= 0)) cam_frame(40, 30); /* the old camera is far off for one block */
     show_report(r);
 }
 
@@ -2367,10 +2968,303 @@ static void export_deps(const char *id, const char *dir, Str *log, int depth) {
     json_free(j);
 }
 
+static int res_exists(const char *kind, const char *id, const char *defdir, const char *ext);
+/* ------------------------------------------------------------ item authoring */
+
+/* display presets: vanilla ones resolve their slots from a vanilla model; designed ones
+   carry their own. Gun convention: modelled like the sprite, in side profile facing south
+   (+Z), barrel pointing east (+X), sights up; flat sprites drawn the same way (barrel to
+   the right). Trident convention: upright, tip up, y -15..16, centred on x 8 and z 8. */
+typedef struct { const char *name, *forms, *src, *parent, *desc, *disp, *flatdisp; } IPreset;
+#define GUN_SLOTS(FPT, FPS, TPT, TPS) \
+    "{\"firstperson_righthand\":{\"rotation\":[0,100,0],\"translation\":" FPT ",\"scale\":[" FPS "," FPS "," FPS "]}," \
+    "\"firstperson_lefthand\":{\"rotation\":[0,-80,0],\"translation\":" FPT ",\"scale\":[" FPS "," FPS "," FPS "]}," \
+    "\"thirdperson_righthand\":{\"rotation\":[-18,90,90],\"translation\":" TPT ",\"scale\":[" TPS "," TPS "," TPS "]}," \
+    "\"thirdperson_lefthand\":{\"rotation\":[-18,-90,-90],\"translation\":" TPT ",\"scale\":[" TPS "," TPS "," TPS "]},"
+static const IPreset IPRESETS[] = {
+    {"generated", "flat", "minecraft:item/generated", "minecraft:item/generated", "icons, food, materials, most items: held low and flat", NULL, NULL},
+    {"handheld", "both", "minecraft:item/handheld", "minecraft:item/handheld", "tools and swords: sprite drawn diagonally, tip at the top right; held by the lower-left end, tip up and forward", NULL, NULL},
+    {"rod", "both", "minecraft:item/handheld_rod", "minecraft:item/handheld_rod", "fishing rod, carrot on a stick: like handheld, held further out", NULL, NULL},
+    {"mace", "both", "minecraft:item/handheld_mace", "minecraft:item/handheld_mace", "mace: like handheld, heavy head, held lower", NULL, NULL},
+    {"bow", "both", "minecraft:item/bow", NULL, "bow: held upright at arm's length", NULL, NULL},
+    {"crossbow", "both", "minecraft:item/crossbow", NULL, "crossbow: sprite pointing to the top right; held level, pointing forward", NULL, NULL},
+    {"horn", "both", "minecraft:item/goat_horn", NULL, "goat horn: held up toward the mouth", NULL, NULL},
+    {"brush", "both", "minecraft:item/brush", NULL, "brush", NULL, NULL},
+    {"block", "model", "minecraft:block/block", NULL, "block-shaped 3D items: the 3/4 view in the inventory, small in the hand", NULL, NULL},
+    {"spyglass", "model", "minecraft:item/spyglass_in_hand", NULL, "a small upright 3D tool held as modelled (vanilla spyglass); centre it on x 8, z 8", NULL, NULL},
+    {"trident", "model", NULL, NULL, "a long upright 3D model held like the trident: tip up, y -15..16, centred on x 8 and z 8",
+     "{\"thirdperson_righthand\":{\"rotation\":[0,60,0],\"translation\":[0.07,5,0.93]},"
+     "\"thirdperson_lefthand\":{\"rotation\":[0,60,0],\"translation\":[0.07,5,1.07]},"
+     "\"firstperson_righthand\":{\"rotation\":[0,-90,25],\"translation\":[5,2.74,-1.18]},"
+     "\"firstperson_lefthand\":{\"rotation\":[0,90,-25],\"translation\":[5,2.74,-1.18]},"
+     "\"gui\":{\"rotation\":[15,-25,-5],\"translation\":[-1.11,-2.21,-8.84],\"scale\":[0.65,0.65,0.65]},"
+     "\"fixed\":{\"rotation\":[0,180,0],\"translation\":[2,-2,-1],\"scale\":[0.5,0.5,0.5]},"
+     "\"ground\":{\"translation\":[2,1,0],\"scale\":[0.25,0.25,0.25]}}", NULL},
+    {"pistol", "both", NULL, NULL, "handguns (16 px long): side profile facing south, barrel to +X, grip under the back half; aimed at the crosshair",
+     GUN_SLOTS("[-2,2.5,-5]", "0.55", "[0,2.6,1.5]", "0.75")
+     "\"gui\":{},\"ground\":{\"translation\":[0,2,0],\"scale\":[0.5,0.5,0.5]},\"fixed\":{\"rotation\":[0,180,0]},"
+     "\"head\":{\"rotation\":[0,180,0],\"translation\":[0,13,7]}}", NULL},
+    {"rifle", "both", NULL, NULL, "long guns (3D: 32 px long, x -8..24; flat: a 16x16 sprite): side profile facing south, barrel to +X; shouldered, stock off the bottom right",
+     GUN_SLOTS("[-2,1.5,-4]", "0.55", "[0,3.6,1.2]", "0.6")
+     "\"gui\":{\"scale\":[0.5,0.5,0.5]},\"ground\":{\"translation\":[0,2,0],\"scale\":[0.35,0.35,0.35]},"
+     "\"fixed\":{\"rotation\":[0,180,0],\"scale\":[0.5,0.5,0.5]},\"head\":{\"rotation\":[0,180,0],\"translation\":[0,13,7]}}",
+     GUN_SLOTS("[-2,1.5,-4]", "0.55", "[0,2.6,1.5]", "0.75")
+     "\"gui\":{},\"ground\":{\"translation\":[0,2,0],\"scale\":[0.5,0.5,0.5]},\"fixed\":{\"rotation\":[0,180,0]},"
+     "\"head\":{\"rotation\":[0,180,0],\"translation\":[0,13,7]}}"},
+};
+#define NIPRESET (int)(sizeof IPRESETS / sizeof IPRESETS[0])
+static const IPreset *ipreset(const char *n) {
+    for (int i = 0; i < NIPRESET; i++) if (!strcmp(IPRESETS[i].name, n)) return &IPRESETS[i];
+    return NULL;
+}
+
+/* the display slot a model resolves for a context, as JSON (NULL: none = identity) */
+static J *dt_find_json(const char *mid, int cx) {
+    char cur[600];
+    snprintf(cur, sizeof cur, "%s", mid);
+    for (int guard = 0; guard < 64; guard++) {
+        RId r;
+        char p[PATH_MAX], e[200];
+        if (!strncmp(cur, "builtin/", 8) || !strncmp(cur, "minecraft:builtin/", 18)) return NULL;
+        if (rid_parse(cur, &r, "block") || !res_find("models", &r, ".json", p, sizeof p, NULL)) return NULL;
+        J *j = json_load(p, e, sizeof e);
+        if (!j) return NULL;
+        J *ds = jget(j, "display"), *d = jget(ds, CTXN[cx]);
+        if (!d && cx_left(cx)) d = jget(ds, CTXN[cx == CX_FPL ? CX_FPR : CX_TPR]);
+        if (d && d->t == J_OBJ) { J *c = jclone(d); json_free(j); return c; }
+        const char *par = jstr(jget(j, "parent"));
+        if (!par) { json_free(j); return NULL; }
+        snprintf(cur, sizeof cur, "%s", par);
+        json_free(j);
+    }
+    return NULL;
+}
+/* every slot written out, so the model's own parents cannot change the preset */
+static J *preset_display(const IPreset *p, int flat) {
+    if (p->disp) {
+        const char *src = flat && p->flatdisp ? p->flatdisp : p->disp;
+        J *d = json_parse(src, strlen(src), NULL, 0);
+        return d ? d : jnew(J_OBJ);
+    }
+    J *d = jnew(J_OBJ);
+    for (int cx = 0; cx < NCX; cx++) {
+        J *s = dt_find_json(p->src, cx);
+        jset(d, CTXN[cx], s ? s : jnew(J_OBJ));
+    }
+    return d;
+}
+
+static int write_json_res(const char *kind, const RId *rid, const J *j, char *path, size_t pn) {
+    res_path(path, pn, S.project, kind, rid, ".json");
+    Str s = {0};
+    json_write(&s, j, 0);
+    sputn(&s, "\n", 1);
+    int rc = write_file(path, s.buf, s.len);
+    sfree(&s);
+    S.dirty = 1;
+    return rc;
+}
+static J *item_node_model(const char *mid) {
+    J *m = jnew(J_OBJ);
+    jset(m, "type", jnew_str("minecraft:model"));
+    jset(m, "model", jnew_str(mid));
+    return m;
+}
+/* the inventory/ground/frame sprite with an in-hand model, like vanilla's spyglass and trident */
+static J *item_node_split(const char *flat, const char *hand) {
+    J *sel = jnew(J_OBJ), *cases = jnew(J_ARR), *c = jnew(J_OBJ), *when = jnew(J_ARR);
+    jset(sel, "type", jnew_str("minecraft:select"));
+    jset(sel, "property", jnew_str("minecraft:display_context"));
+    static const char *W[] = {"gui", "ground", "fixed", "on_shelf"};
+    for (int i = 0; i < 4; i++) jpush(when, jnew_str(W[i]));
+    jset(c, "when", when);
+    jset(c, "model", item_node_model(flat));
+    jpush(cases, c);
+    jset(sel, "cases", cases);
+    jset(sel, "fallback", item_node_model(hand));
+    return sel;
+}
+static int write_item_def(const RId *rid, J *node, Str *log, char *err, size_t errn) {
+    J *it = jnew(J_OBJ);
+    jset(it, "model", node);
+    char p[PATH_MAX];
+    int rc = write_json_res("items", rid, it, p, sizeof p);
+    json_free(it);
+    if (rc) { snprintf(err, errn, "cannot write %s", p); return -1; }
+    sappend(log, "%s\n", p);
+    return 0;
+}
+
+/* a sprite for a flat item: must be 16x16 per frame and in an atlas; a missing one under
+   item/ is created blank so it can be painted */
+static int item_sprite(const char *id, char *key, size_t kn, Str *log, char *err, size_t errn) {
+    RId r;
+    if (rid_parse(id, &r, "item")) { snprintf(err, errn, "bad texture id %s", id); return -1; }
+    rid_str(&r, key, kn);
+    if (strncmp(r.path, "item/", 5) && strncmp(r.path, "block/", 6)) {
+        snprintf(err, errn, "%s: item sprites must live under textures/item/ (or block/): only those atlases bake", key);
+        return -1;
+    }
+    Tex *t = tex_get(key);
+    if (!t->src) {
+        uint32_t px[256] = {0};
+        if (tex_save(t, px, 16, 16, err, errn)) return -1;
+        sappend(log, "created %s: a blank 16x16 sprite to paint (texture set / pixel / texture import)\n", key);
+        return 0;
+    }
+    if (t->fw != 16 || t->fh != 16) {
+        snprintf(err, errn, "%s is %dx%d per frame: textured items are 16x16 (texture resize %s 16 16, then fix it by hand)", key, t->fw, t->fh, key);
+        return -1;
+    }
+    return 0;
+}
+static int flat_model(const char *mid, char **texs, int ntex, const IPreset *p, Str *log, char *err, size_t errn) {
+    J *m = jnew(J_OBJ), *tx = jnew(J_OBJ);
+    jset(m, "parent", jnew_str(p->parent ? p->parent : "minecraft:item/generated"));
+    for (int i = 0; i < ntex; i++) {
+        char key[600], slot[16];
+        if (item_sprite(texs[i], key, sizeof key, log, err, errn)) { json_free(m); json_free(tx); return -1; }
+        snprintf(slot, sizeof slot, "layer%d", i);
+        jset(tx, slot, jnew_str(key));
+    }
+    jset(m, "textures", tx);
+    if (!p->parent) jset(m, "display", preset_display(p, 1));
+    int rc = model_write(mid, m, err, errn);
+    json_free(m);
+    if (!rc) sappend(log, "model %s (%s, display %s)\n", mid, ntex > 1 ? "sprite layers" : "sprite", p->name);
+    return rc;
+}
+/* the in-hand 3D model: MODEL itself when it is the target, else a child that adds the display */
+static int hand_model(const char *target, const char *model, const IPreset *p, Str *log, char *err, size_t errn) {
+    RId a, b;
+    char ka[600], kb[600];
+    rid_parse(target, &a, "item"); rid_parse(model, &b, "item");
+    rid_str(&a, ka, sizeof ka); rid_str(&b, kb, sizeof kb);
+    J *m;
+    if (!strcmp(ka, kb)) {
+        char path[PATH_MAX], e[200];
+        if (!res_find("models", &b, ".json", path, sizeof path, NULL) || !(m = json_load(path, e, sizeof e))) { snprintf(err, errn, "cannot read %s", kb); return -1; }
+    } else {
+        m = jnew(J_OBJ);
+        jset(m, "parent", jnew_str(kb));
+    }
+    jset(m, "display", preset_display(p, 0));
+    int rc = model_write(ka, m, err, errn);
+    json_free(m);
+    if (!rc) sappend(log, "model %s (%s, display %s)\n", ka, strcmp(ka, kb) ? "child of the 3D model" : "the 3D model", p->name);
+    return rc;
+}
+
+/* a block's item: its block model (or --model) or a flat sprite */
+static int block_item(const RId *b, const char *mode, const char *arg, Str *log, char *err, size_t errn) {
+    char name[600];
+    rid_str(b, name, sizeof name);
+    if (!strcmp(mode, "flat")) {
+        char mid[700], tdef[700];
+        snprintf(mid, sizeof mid, "%s:item/%s", b->ns, b->path);
+        snprintf(tdef, sizeof tdef, "%s:item/%s", b->ns, b->path);
+        char *tx = (char *)(arg ? arg : tdef);
+        if (flat_model(mid, &tx, 1, ipreset("generated"), log, err, errn)) return -1;
+        return write_item_def(b, item_node_model(mid), log, err, errn);
+    }
+    if (strcmp(mode, "block")) { snprintf(err, errn, "the item is \"block\" (its block model) or \"flat\" (a 16x16 sprite)"); return -1; }
+    char mid[700] = "";
+    if (arg) {
+        RId mr;
+        if (rid_parse(arg, &mr, "block")) { snprintf(err, errn, "bad model %s", arg); return -1; }
+        rid_str(&mr, mid, sizeof mid);
+    } else {
+        char p[PATH_MAX], e[200];
+        J *bs = res_find("blockstates", b, ".json", p, sizeof p, NULL) ? json_load(p, e, sizeof e) : NULL;
+        J *v = jget(bs, "variants");
+        if (v && v->t == J_OBJ && v->n) {
+            J *x = v->items[0];
+            if (x->t == J_ARR && x->n) x = x->items[0];
+            if (jstr(jget(x, "model"))) snprintf(mid, sizeof mid, "%s", jstr(jget(x, "model")));
+        }
+        J *mp = jget(bs, "multipart");
+        if (!mid[0] && mp && mp->t == J_ARR && mp->n) {
+            J *x = jget(mp->items[0], "apply");
+            if (x && x->t == J_ARR && x->n) x = x->items[0];
+            if (jstr(jget(x, "model"))) snprintf(mid, sizeof mid, "%s", jstr(jget(x, "model")));
+            sappend(log, "note: a multipart block; vanilla gives fences and walls their own inventory model (block/oak_fence_inventory): pass --model\n");
+        }
+        json_free(bs);
+        if (!mid[0]) { snprintf(err, errn, "no blockstate model for %s: pass --model MODEL", name); return -1; }
+    }
+    if (!res_exists("models", mid, "block", ".json")) { snprintf(err, errn, "model %s not found", mid); return -1; }
+    return write_item_def(b, item_node_model(mid), log, err, errn);
+}
+
+static int parse3(const char *s, float v[3]) {
+    char *e;
+    for (int k = 0; k < 3; k++) {
+        v[k] = strtof(s, &e);
+        if (e == s) return -1;
+        if (k < 2) { if (*e != ',') { if (*e == 0 && k == 0) { v[1] = v[2] = v[0]; return 0; } return -1; } s = e + 1; }
+    }
+    return *e ? -1 : 0;
+}
+static J *num3j(const float v[3]) {
+    J *a = jnew(J_ARR);
+    for (int k = 0; k < 3; k++) jpush(a, jnew_num(roundf(v[k] * 1000) / 1000));
+    return a;
+}
+
+/* --like: every "model" naming the vanilla block is renamed after ours; missing ones are
+   created (parent = the vanilla model or its template, with our textures) */
+static void like_rename(J *bs, const char *lid, const char *ns, const char *name, J *ourtex, Str *log) {
+    char err[400];
+        /* walk every "model" string */
+        J *stack[4096];
+        int sp = 0;
+        stack[sp++] = bs;
+        while (sp) {
+            J *j = stack[--sp];
+            for (int i = 0; i < j->n; i++) {
+                J *it = j->items[i];
+                if (j->t == J_OBJ && !strcmp(j->keys[i], "model") && it->t == J_STR) {
+                    RId mr;
+                    if (rid_parse(it->str, &mr, "block")) continue;
+                    char *hit = strstr(mr.path, lid);
+                    if (!hit) continue; /* shared vanilla model: keep */
+                    char np[600];
+                    snprintf(np, sizeof np, "%s:%.*s%s%s", ns, (int)(hit - mr.path), mr.path, name, hit + strlen(lid));
+                    RId nr;
+                    rid_parse(np, &nr, "block");
+                    char existing[PATH_MAX];
+                    if (!res_find("models", &nr, ".json", existing, sizeof existing, NULL)) {
+                        char vp[PATH_MAX];
+                        J *nm = jnew(J_OBJ);
+                        J *vm = res_find("models", &mr, ".json", vp, sizeof vp, NULL) ? json_load(vp, NULL, 0) : NULL;
+                        const char *vpar = jstr(jget(vm, "parent"));
+                        /* vanilla model with its own elements: inherit it; else inherit its template */
+                        char mrid[600];
+                        rid_str(&mr, mrid, sizeof mrid);
+                        jset(nm, "parent", jnew_str(jget(vm, "elements") || !vpar ? mrid : vpar));
+                        jset(nm, "textures", jclone(ourtex));
+                        if (model_write(np, nm, err, sizeof err) == 0) {
+                            res_path(existing, sizeof existing, S.project, "models", &nr, ".json");
+                            sappend(log, "%s\n", existing);
+                        }
+                        json_free(nm); json_free(vm);
+                    }
+                    free(it->str);
+                    it->str = strdup(np);
+                } else if ((it->t == J_OBJ || it->t == J_ARR) && sp < 4096) stack[sp++] = it;
+            }
+        }
+}
+
 static void cmd_export(Reply *r, char **a, int n) {
-    /* export MODEL_ID [DIR] [--like VANILLA_BLOCK] [--name BLOCK] */
-    char *like = take_opt(a, &n, "--like"), *bname = take_opt(a, &n, "--name");
-    if (n < 2 || n > 3) ERR("usage: export MODEL_ID [DIR] [--like VANILLA_BLOCK] [--name BLOCK]");
+    /* export MODEL_ID [DIR] --item block|flat[:TEX]|none [--item-model M] [--like VANILLA_BLOCK] [--name BLOCK] */
+    char *like = take_opt(a, &n, "--like"), *bname = take_opt(a, &n, "--name"), *itm = take_opt(a, &n, "--item"), *imodel = take_opt(a, &n, "--item-model");
+    if (n < 2 || n > 3) ERR("usage: export MODEL_ID [DIR] --item block|flat[:TEXTURE]|none [--like VANILLA_BLOCK] [--name BLOCK]");
+    if (!itm || (strcmp(itm, "block") && strcmp(itm, "none") && strncmp(itm, "flat", 4)) || (!strncmp(itm, "flat", 4) && itm[4] && itm[4] != ':'))
+        ERR("choose how the block's item looks: --item block (its block model, like stone or stairs; --item-model M for another"
+            " model, like a fence's inventory model), --item flat[:TEXTURE] (a 16x16 sprite, like doors, kelp or lanterns;"
+            " default texture NS:item/NAME), or --item none (no item)");
+    if (imodel && strcmp(itm, "block")) ERR("--item-model goes with --item block");
     const char *dir = n == 3 ? a[2] : S.project;
     if (dir[0] != '/') ERR("DIR must be absolute");
     RId rid;
@@ -2405,45 +3299,7 @@ static void cmd_export(Reply *r, char **a, int n) {
         resolve_model(id, &ours, NULL);
         J *ourtex = jclone(ours.textures);
         rmodel_free(&ours);
-        /* walk every "model" string */
-        J *stack[4096];
-        int sp = 0;
-        stack[sp++] = bs;
-        while (sp) {
-            J *j = stack[--sp];
-            for (int i = 0; i < j->n; i++) {
-                J *it = j->items[i];
-                if (j->t == J_OBJ && !strcmp(j->keys[i], "model") && it->t == J_STR) {
-                    RId mr;
-                    if (rid_parse(it->str, &mr, "block")) continue;
-                    char *hit = strstr(mr.path, lid);
-                    if (!hit) continue; /* shared vanilla model: keep */
-                    char np[600];
-                    snprintf(np, sizeof np, "%s:%.*s%s%s", rid.ns, (int)(hit - mr.path), mr.path, name, hit + strlen(lid));
-                    RId nr;
-                    rid_parse(np, &nr, "block");
-                    char existing[PATH_MAX];
-                    if (!res_find("models", &nr, ".json", existing, sizeof existing, NULL)) {
-                        char vp[PATH_MAX];
-                        J *nm = jnew(J_OBJ);
-                        J *vm = res_find("models", &mr, ".json", vp, sizeof vp, NULL) ? json_load(vp, NULL, 0) : NULL;
-                        const char *vpar = jstr(jget(vm, "parent"));
-                        /* vanilla model with its own elements: inherit it; else inherit its template */
-                        char mrid[600];
-                        rid_str(&mr, mrid, sizeof mrid);
-                        jset(nm, "parent", jnew_str(jget(vm, "elements") || !vpar ? mrid : vpar));
-                        jset(nm, "textures", jclone(ourtex));
-                        if (model_write(np, nm, err, sizeof err) == 0) {
-                            res_path(existing, sizeof existing, S.project, "models", &nr, ".json");
-                            sappend(log, "%s\n", existing);
-                        }
-                        json_free(nm); json_free(vm);
-                    }
-                    free(it->str);
-                    it->str = strdup(np);
-                } else if ((it->t == J_OBJ || it->t == J_ARR) && sp < 4096) stack[sp++] = it;
-            }
-        }
+        like_rename(bs, lid, rid.ns, name, ourtex, log);
         json_free(ourtex);
     } else {
         bs = jnew(J_OBJ);
@@ -2459,16 +3315,56 @@ static void cmd_export(Reply *r, char **a, int n) {
     if (write_file(bsp, s.buf, s.len)) { sfree(&s); ERR("cannot write %s", bsp); }
     sappend(log, "%s\n", bsp);
     sfree(&s);
-    J *it = jnew(J_OBJ), *m = jnew(J_OBJ);
-    jset(m, "type", jnew_str("minecraft:model"));
-    jset(m, "model", jnew_str(id));
-    jset(it, "model", m);
-    json_write(&s, it, 0);
-    sputn(&s, "\n", 1);
-    json_free(it);
-    if (write_file(itp, s.buf, s.len)) { sfree(&s); ERR("cannot write %s", itp); }
-    sappend(log, "%s\n", itp);
-    sfree(&s);
+    if (!strcmp(itm, "none")) sappend(log, "(no item)\n");
+    else {
+        J *node = NULL;
+        char fmid[700] = "";
+        if (!strncmp(itm, "flat", 4)) {
+            char tdef[700], *tx = tdef;
+            snprintf(tdef, sizeof tdef, "%s:item/%s", brid.ns, name);
+            if (itm[4] == ':') tx = itm + 5;
+            snprintf(fmid, sizeof fmid, "%s:item/%s", brid.ns, name);
+            if (flat_model(fmid, &tx, 1, ipreset("generated"), log, err, sizeof err)) ERR("%s", err);
+            node = item_node_model(fmid);
+        } else if (like && !imodel) {
+            /* vanilla's own item definition for that block (fences use an inventory model) */
+            RId lr;
+            char lp[PATH_MAX];
+            J *vi = NULL;
+            if (!rid_parse(like, &lr, NULL) && res_find("items", &lr, ".json", lp, sizeof lp, NULL)) vi = json_load(lp, NULL, 0);
+            if (vi && jget(vi, "model")) {
+                RModel ours;
+                resolve_model(id, &ours, NULL);
+                J *ourtex = jclone(ours.textures);
+                rmodel_free(&ours);
+                like_rename(vi, lr.path, rid.ns, name, ourtex, log);
+                json_free(ourtex);
+                node = jclone(jget(vi, "model"));
+            }
+            json_free(vi);
+        }
+        if (!node) node = item_node_model(imodel ? imodel : id);
+        J *it = jnew(J_OBJ);
+        jset(it, "model", node);
+        json_write(&s, it, 0);
+        sputn(&s, "\n", 1);
+        if (write_file(itp, s.buf, s.len)) { json_free(it); sfree(&s); ERR("cannot write %s", itp); }
+        sappend(log, "%s\n", itp);
+        sfree(&s);
+        /* models the item uses, for a DIR export */
+        J *stack[256];
+        int sp = 0;
+        stack[sp++] = it;
+        while (sp) {
+            J *j = stack[--sp];
+            for (int i = 0; i < j->n; i++) {
+                J *x = j->items[i];
+                if (j->t == J_OBJ && !strcmp(j->keys[i], "model") && x->t == J_STR) export_deps(x->str, dir, log, 0);
+                else if ((x->t == J_OBJ || x->t == J_ARR) && sp < 256) stack[sp++] = x;
+            }
+        }
+        json_free(it);
+    }
     export_deps(id, dir, log, 0);
     if (like) {
         /* the renamed sibling models too */
@@ -2487,6 +3383,164 @@ static void cmd_export(Reply *r, char **a, int n) {
         json_free(b2);
     }
     sappend(&r->line, "ok block %s:%s", brid.ns, name);
+}
+
+static void cmd_item(Reply *r, char **a, int n) {
+    char err[600];
+    if (n < 2) ERR("usage: item presets | new | block | display | get (cube -h)");
+    const char *sub = a[1];
+    r->has_data = 1;
+    Str *log = &r->data;
+    if (!strcmp(sub, "presets")) {
+        for (int i = 0; i < NIPRESET; i++)
+            sappend(log, "%-10s %-5s %s\n", IPRESETS[i].name, !strcmp(IPRESETS[i].forms, "both") ? "both" : IPRESETS[i].forms, IPRESETS[i].desc);
+        sappend(log, "(flat = a 16x16 sprite, model = a 3D model; both work for either)\n");
+        sappend(&r->line, "ok %d presets", NIPRESET);
+        return;
+    }
+    if (!strcmp(sub, "new")) {
+        char *disp = take_opt(a, &n, "--display"), *flat = take_opt(a, &n, "--flat");
+        if (n < 3) ERR("usage: item new ID flat [TEXTURE ...] [--display PRESET] | item new ID model MODEL [--flat TEXTURE] [--display PRESET]");
+        RId rid;
+        if (rid_parse(a[2], &rid, NULL) || strchr(rid.path, '/')) ERR("bad item id %s (ns:name)", a[2]);
+        char mid[700];
+        snprintf(mid, sizeof mid, "%s:item/%s", rid.ns, rid.path);
+        if (n >= 4 && !strcmp(a[3], "flat")) {
+            const IPreset *p = ipreset(disp ? disp : "generated");
+            if (!p) ERR("no preset %s (item presets)", disp);
+            if (!strcmp(p->forms, "model")) ERR("preset %s is for 3D models", p->name);
+            if (flat) ERR("--flat is for model items");
+            char tdef[700], *td = tdef;
+            snprintf(tdef, sizeof tdef, "%s:item/%s", rid.ns, rid.path);
+            if (flat_model(mid, n > 4 ? a + 4 : &td, n > 4 ? n - 4 : 1, p, log, err, sizeof err)) ERR("%s", err);
+            if (write_item_def(&rid, item_node_model(mid), log, err, sizeof err)) ERR("%s", err);
+            sappend(&r->line, "ok item %s:%s, flat (%s)", rid.ns, rid.path, p->name);
+            return;
+        }
+        if (n != 5 || strcmp(a[3], "model")) ERR("usage: item new ID flat [TEXTURE ...] [--display PRESET] | item new ID model MODEL [--flat TEXTURE] [--display PRESET]");
+        RId mr;
+        char model[700];
+        if (rid_parse(a[4], &mr, "item")) ERR("bad model %s", a[4]);
+        rid_str(&mr, model, sizeof model);
+        if (!res_exists("models", model, "item", ".json")) ERR("model %s not found (write it first: model set ID < model.json)", model);
+        const IPreset *p = disp ? ipreset(disp) : !strncmp(mr.path, "block/", 6) ? ipreset("block") : NULL;
+        if (!p && disp) ERR("no preset %s (item presets)", disp);
+        if (!p) ERR("%s: choose how it is held: --display PRESET (item presets lists them)", model);
+        if (!strcmp(p->forms, "flat")) ERR("preset %s is for flat sprites", p->name);
+        if (flat) {
+            char hand[720];
+            snprintf(hand, sizeof hand, "%s_in_hand", mid);
+            if (!strcmp(model, mid)) ERR("%s is the path the flat sprite's model needs: name the 3D model %s (or anything else)", model, hand);
+            char *tx = flat;
+            if (flat_model(mid, &tx, 1, ipreset("generated"), log, err, sizeof err)) ERR("%s", err);
+            if (hand_model(hand, model, p, log, err, sizeof err)) ERR("%s", err);
+            if (write_item_def(&rid, item_node_split(mid, hand), log, err, sizeof err)) ERR("%s", err);
+            sappend(&r->line, "ok item %s:%s, 3D in hand (%s), flat sprite in the inventory, on the ground and in frames", rid.ns, rid.path, p->name);
+            return;
+        }
+        if (hand_model(mid, model, p, log, err, sizeof err)) ERR("%s", err);
+        if (write_item_def(&rid, item_node_model(mid), log, err, sizeof err)) ERR("%s", err);
+        sappend(&r->line, "ok item %s:%s, 3D (%s)", rid.ns, rid.path, p->name);
+        return;
+    }
+    if (!strcmp(sub, "block")) {
+        char *model = take_opt(a, &n, "--model");
+        if (n < 4 || n > 5 || (strcmp(a[3], "block") && strcmp(a[3], "flat")) || (n == 5 && !strcmp(a[3], "block")))
+            ERR("usage: item block NAME block [--model MODEL] | item block NAME flat [TEXTURE]");
+        RId b;
+        if (rid_parse(a[2], &b, NULL)) ERR("bad block %s", a[2]);
+        if (!res_exists("blockstates", a[2], NULL, ".json")) ERR("no blockstate for %s", a[2]);
+        if (block_item(&b, a[3], !strcmp(a[3], "flat") ? (n == 5 ? a[4] : NULL) : model, log, err, sizeof err)) ERR("%s", err);
+        sappend(&r->line, "ok block item %s:%s as %s", b.ns, b.path, !strcmp(a[3], "flat") ? "a flat sprite" : "its block model");
+        return;
+    }
+    if (!strcmp(sub, "display") || !strcmp(sub, "get")) {
+        if (n < 3) ERR("usage: item display ID PRESET | item display ID CONTEXT [rotation=X,Y,Z] [translation=X,Y,Z] [scale=S|X,Y,Z] | item get ID");
+        RId rid;
+        if (rid_parse(a[2], &rid, NULL)) ERR("bad item id %s", a[2]);
+        char name[600];
+        rid_str(&rid, name, sizeof name);
+        if (!strcmp(sub, "get")) {
+            static const int ORD[] = {CX_GUI, CX_FPR, CX_FPL, CX_TPR, CX_TPL, CX_GROUND, CX_FIXED, CX_HEAD, CX_SHELF};
+            for (int i = 0; i < NCX; i++) {
+                int cx = ORD[i];
+                List ids = {0};
+                Str save = scene_note;
+                memset(&scene_note, 0, sizeof scene_note);
+                item_models(name, cx, &ids);
+                sfree(&scene_note);
+                scene_note = save;
+                sappend(log, "%-22s ", CTXN[cx]);
+                for (int k = 0; k < ids.n; k++) sappend(log, "%s%s", k ? " + " : "", ids.v[k]);
+                if (!ids.n) sappend(log, "nothing");
+                DT d;
+                if (niparts && dt_find(iparts[0].id, cx, &d))
+                    sappend(log, "\n%22s rotation %g,%g,%g translation %g,%g,%g scale %g,%g,%g  (from %s%s)", "", d.r[0], d.r[1], d.r[2], d.t[0] * 16, d.t[1] * 16,
+                            d.t[2] * 16, d.s[0], d.s[1], d.s[2], d.from, cx_left(cx) ? "; the game mirrors it: translation x, rotation y, z negated" : "");
+                else sappend(log, "\n%22s no display transform (identity)", "");
+                if (cx == CX_GUI && niparts) sappend(log, "; gui_light %s", gui_light_front(iparts[0].id) ? "front" : "side");
+                sappend(log, "\n");
+                list_free(&ids);
+            }
+            sappend(&r->line, "ok %s", name);
+            return;
+        }
+        int cx = n >= 4 ? cx_parse(a[3]) : -1;
+        const IPreset *p = n == 4 && cx < 0 ? ipreset(a[3]) : NULL;
+        if (cx < 0 && !p) ERR("%s is neither a context nor a preset (item presets)", n >= 4 ? a[3] : "?");
+        List ids = {0};
+        Str save = scene_note;
+        memset(&scene_note, 0, sizeof scene_note);
+        item_models(name, cx >= 0 ? cx : CX_FPR, &ids);
+        sfree(&scene_note);
+        scene_note = save;
+        if (!niparts) { list_free(&ids); ERR("%s draws no model there", name); }
+        char target[600];
+        snprintf(target, sizeof target, "%s", iparts[0].id);
+        list_free(&ids);
+        RId tr;
+        char tp[PATH_MAX], e[200];
+        if (rid_parse(target, &tr, "item") || !res_find("models", &tr, ".json", tp, sizeof tp, NULL)) ERR("model %s not found", target);
+        if (strncmp(tp, S.project, strlen(S.project))) ERR("%s is a vanilla model: give the item its own model first (item new)", target);
+        J *m = json_load(tp, e, sizeof e);
+        if (!m) ERR("%s: %s", tp, e);
+        RModel rm;
+        resolve_model(target, &rm, NULL);
+        int isflat = rm.generated;
+        rmodel_free(&rm);
+        if (p) {
+            if (!strcmp(p->forms, isflat ? "model" : "flat")) { json_free(m); ERR("preset %s is for %s", p->name, isflat ? "3D models" : "flat sprites"); }
+            if (isflat && p->parent) { jset(m, "parent", jnew_str(p->parent)); jdel(m, "display"); }
+            else {
+                if (isflat) jset(m, "parent", jnew_str("minecraft:item/generated"));
+                jset(m, "display", preset_display(p, isflat));
+            }
+        } else {
+            J *slot = dt_find_json(target, cx);
+            if (!slot) slot = jnew(J_OBJ);
+            for (int i = 4; i < n; i++) {
+                char *eq = strchr(a[i], '=');
+                float v[3];
+                if (!eq || parse3(eq + 1, v)) { json_free(slot); json_free(m); ERR("bad %s (rotation=X,Y,Z translation=X,Y,Z scale=S or X,Y,Z)", a[i]); }
+                *eq = 0;
+                if (strcmp(a[i], "rotation") && strcmp(a[i], "translation") && strcmp(a[i], "scale")) { json_free(slot); json_free(m); ERR("unknown %s", a[i]); }
+                jset(slot, a[i], num3j(v));
+            }
+            J *ds = jget(m, "display");
+            if (!ds || ds->t != J_OBJ) { jset(m, "display", jnew(J_OBJ)); ds = jget(m, "display"); }
+            jset(ds, CTXN[cx], slot);
+        }
+        int rc = model_write(target, m, err, sizeof err);
+        Str s = {0};
+        json_write(&s, jget(m, "display") ? jget(m, "display") : jget(m, "parent"), 0);
+        json_free(m);
+        if (rc) { sfree(&s); ERR("%s", err); }
+        sappend(log, "%s\n", s.buf);
+        sfree(&s);
+        sappend(&r->line, "ok %s: %s %s", target, p ? "preset" : CTXN[cx], p ? p->name : "set");
+        return;
+    }
+    ERR("usage: item presets | new | block | display | get (cube -h)");
 }
 
 /* --------------------------------------------------------------- dispatch */
@@ -2869,7 +3923,52 @@ static void style_similar(const Style *s, Str *o, int k) {
     for (int i = 0; i < nb; i++) sappend(o, "%s%s", i ? ", " : "", VB.name[best[i]]);
 }
 
+static int item_style_line(Str *o, Tex *t, int verbose);
+/* how project models use a texture: 1 = a layerN of a flat item (a sprite), 0 = on model
+   elements, -1 = not named by any project model */
+static int texture_use(const char *texid) {
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/assets", S.project);
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *de;
+    int use = -1;
+    while ((de = readdir(d)) && use != 1) {
+        if (de->d_name[0] == '.') continue;
+        char md[PATH_MAX];
+        snprintf(md, sizeof md, "%s/%s/models", dir, de->d_name);
+        List l = {0};
+        walk_sorted(md, ".json", &l);
+        for (int i = 0; i < l.n && use != 1; i++) {
+            char p[PATH_MAX];
+            snprintf(p, sizeof p, "%s/%s.json", md, l.v[i]);
+            J *j = json_load(p, NULL, 0), *tx = jget(j, "textures");
+            for (int k = 0; tx && tx->t == J_OBJ && k < tx->n; k++) {
+                const char *v = jstr(tx->items[k]) ? jstr(tx->items[k]) : jstr(jget(tx->items[k], "sprite"));
+                RId r;
+                char key[600];
+                if (!v || v[0] == '#' || rid_parse(v, &r, "block")) continue;
+                rid_str(&r, key, sizeof key);
+                if (strcmp(key, texid)) continue;
+                if (!strncmp(tx->keys[k], "layer", 5)) use = 1;
+                else if (use < 0) use = 0;
+            }
+            json_free(j);
+        }
+        list_free(&l);
+    }
+    closedir(d);
+    return use;
+}
+static int is_item_sprite(Tex *t) {
+    if (!strstr(t->id, ":item/")) return 0;
+    int u = t->src == 1 ? texture_use(t->id) : -1;
+    if (u >= 0) return u;
+    for (int i = 0; i < t->fw * t->fh; i++) if (!(t->px[(size_t)(i / t->fw) * t->w + i % t->fw] >> 24)) return 1; /* sprites have a transparent background */
+    return 0;
+}
 static int style_line(Str *o, Tex *t, int verbose) {
+    if (is_item_sprite(t)) return item_style_line(o, t, verbose);
     vanilla_baseline();
     Style s = tex_style(t);
     if (!s.ok) { sappend(o, "%-36s  (mostly transparent, skipped)\n", t->id); return 0; }
@@ -2890,6 +3989,204 @@ static int style_line(Str *o, Tex *t, int verbose) {
         sappend(o, "\n");
     }
     return f + res_off;
+}
+
+/* item sprites (textures/item, drawn as extruded 16x16 sprites): vanilla's own numbers.
+   outline   share of silhouette edge pixels darker than the pixels just inside them
+   light     mean brightness of the top-left neighbour minus the bottom-right one (> 0 =
+             lit from the top left, like every vanilla item)
+   plus colours and contrast as for blocks, and partial alpha (vanilla: never) */
+enum { IM_COLOURS, IM_CONTRAST, IM_OUTLINE, IM_LIGHT, NIM };
+static const char *IM_NAME[NIM] = {"colours", "contrast", "outline", "light"};
+typedef struct { int ok, partial, n; double m[NIM], luma; } IStyle;
+
+static IStyle istyle_of(const uint32_t *px, int stride, int w, int h) {
+    IStyle s = {0};
+#define A(x, y) (px[(size_t)(y) * stride + (x)] >> 24)
+#define OPQ(x, y) ((x) >= 0 && (y) >= 0 && (x) < w && (y) < h && A(x, y) >= 128)
+#define LUM(x, y) luma_of(px[(size_t)(y) * stride + (x)] & 0xffffff)
+    uint32_t *cols = malloc(sizeof(uint32_t) * (size_t)w * h);
+    int n = 0, edges = 0, darker = 0, nl = 0;
+    double sum = 0, sum2 = 0, lsum = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            unsigned a = A(x, y);
+            if (a > 0 && a < 255) s.partial++;
+            if (!OPQ(x, y)) continue;
+            cols[n++] = px[(size_t)y * stride + x] & 0xffffff;
+            double l = LUM(x, y);
+            sum += l; sum2 += l * l;
+            int edge = !OPQ(x + 1, y) || !OPQ(x - 1, y) || !OPQ(x, y + 1) || !OPQ(x, y - 1);
+            if (edge) {
+                static const int d[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                double mn = 1e9;
+                for (int k = 0; k < 4; k++) {
+                    int X = x + d[k][0], Y = y + d[k][1];
+                    if (!OPQ(X, Y) || !OPQ(X + 1, Y) || !OPQ(X - 1, Y) || !OPQ(X, Y + 1) || !OPQ(X, Y - 1)) continue;
+                    if (LUM(X, Y) < mn) mn = LUM(X, Y);
+                }
+                if (mn < 1e8) { edges++; if (l < mn - 2) darker++; }
+            }
+            if (OPQ(x - 1, y - 1) && OPQ(x + 1, y + 1)) { lsum += LUM(x - 1, y - 1) - LUM(x + 1, y + 1); nl++; }
+        }
+#undef A
+#undef OPQ
+#undef LUM
+    if (n >= 8) {
+        qsort(cols, (size_t)n, sizeof *cols, u32cmp);
+        int distinct = 0;
+        for (int i = 0; i < n; i++) if (!i || cols[i] != cols[i - 1]) distinct++;
+        s.ok = 1;
+        s.n = n;
+        s.m[IM_COLOURS] = distinct;
+        double mean = sum / n;
+        s.luma = mean;
+        s.m[IM_CONTRAST] = sqrt(fmax(0, sum2 / n - mean * mean));
+        s.m[IM_OUTLINE] = edges ? (double)darker / edges : 0;
+        s.m[IM_LIGHT] = nl ? lsum / nl : 0;
+    }
+    free(cols);
+    return s;
+}
+
+static struct { int n; char **name; IStyle *st; double p5[NIM], p50[NIM], p95[NIM]; int done; } IB;
+static void item_baseline(void) {
+    if (IB.done) return;
+    IB.done = 1;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/assets/minecraft/textures/item", S.vanilla);
+    List l = {0};
+    walk_sorted(dir, ".png", &l);
+    IB.name = calloc((size_t)l.n + 1, sizeof(char *));
+    IB.st = calloc((size_t)l.n + 1, sizeof(IStyle));
+    for (int i = 0; i < l.n; i++) {
+        char p[PATH_MAX], e[200];
+        snprintf(p, sizeof p, "%s/%s.png", dir, l.v[i]);
+        int w, h;
+        uint32_t *px;
+        if (png_read(p, &w, &h, &px, e, sizeof e)) continue;
+        if (w == 16 && h >= 16) {
+            IStyle s = istyle_of(px, w, 16, 16);
+            if (s.ok) { IB.name[IB.n] = strdup(l.v[i]); IB.st[IB.n++] = s; }
+        }
+        free(px);
+    }
+    list_free(&l);
+    if (!IB.n) return;
+    double *v = malloc(sizeof(double) * IB.n);
+    for (int m = 0; m < NIM; m++) {
+        for (int i = 0; i < IB.n; i++) v[i] = IB.st[i].m[m];
+        qsort(v, (size_t)IB.n, sizeof *v, dcmp);
+        IB.p5[m] = v[(int)(0.05 * (IB.n - 1) + 0.5)];
+        IB.p50[m] = v[(int)(0.50 * (IB.n - 1) + 0.5)];
+        IB.p95[m] = v[(int)(0.95 * (IB.n - 1) + 0.5)];
+    }
+    free(v);
+}
+static const char *im_hint(int m, int high) {
+    switch (m) {
+    case IM_COLOURS: return high ? "too many colours: vanilla items use one short ramp per material (texture palette ITEM shows them; texture quantize ID N --palette-from ITEM)" : "";
+    case IM_CONTRAST: return high ? "very high contrast" : "low contrast: reads as a flat blob in the hotbar";
+    case IM_OUTLINE: return high ? "" : "no dark outline: vanilla items edge their silhouette with a darker shade of the same hue (about 0.6x the lightness inside; almost never black)";
+    case IM_LIGHT: return high ? "" : "lit from the wrong side: vanilla items are lit from the top left (lighter top-left edges, darker bottom-right)";
+    }
+    return "";
+}
+static int item_style_line(Str *o, Tex *t, int verbose) {
+    item_baseline();
+    int ox, oy;
+    frame_xy(t, 0, &ox, &oy);
+    IStyle s = istyle_of(t->px + (size_t)oy * t->w + ox, t->w, t->fw, t->fh);
+    int res_off = t->fw != 16 || t->fh != 16;
+    if (!s.ok) { sappend(o, "%-36s  (item sprite, nearly empty: skipped)\n", t->id); return res_off ? 2 : 0; }
+    int hl[NIM], f = 0;
+    for (int m = 0; m < NIM; m++) {
+        hl[m] = 0;
+        if (!IB.n) continue;
+        if (s.m[m] > IB.p95[m] + 1e-9 && (m == IM_COLOURS || m == IM_CONTRAST)) hl[m] = 1;
+        else if (s.m[m] < IB.p5[m] - 1e-9 && m != IM_COLOURS) hl[m] = -1;
+        if (hl[m]) f++;
+    }
+    int bad = f + (res_off ? 2 : 0) + (s.partial ? 1 : 0);
+    sappend(o, "%-36s %s  %dx%d item  colours %d  contrast %.1f  outline %.2f  light %+.1f%s\n", t->id,
+            bad == 0 ? "ok       " : bad == 1 ? "check    " : "off-style", t->fw, t->fh, (int)s.m[IM_COLOURS], s.m[IM_CONTRAST], s.m[IM_OUTLINE],
+            s.m[IM_LIGHT], t->src == 2 ? "  (vanilla)" : "");
+    if (res_off) sappend(o, "    item sprites are 16x16 (texture resize ID 16 16, then fix it by hand)\n");
+    if (s.partial) sappend(o, "    %d half-transparent pixels: vanilla item sprites use only alpha 0 and 255\n", s.partial);
+    for (int m = 0; m < NIM; m++)
+        if (hl[m])
+            sappend(o, "    %s %s (vanilla items p5..p95 %.3g..%.3g, median %.3g): %s\n", IM_NAME[m], hl[m] > 0 ? "high" : "low", IB.p5[m],
+                    IB.p95[m], IB.p50[m], im_hint(m, hl[m] > 0));
+    if (verbose || f) {
+        int best[5];
+        double bd[5];
+        int nb = 0;
+        for (int i = 0; i < IB.n; i++) {
+            double d = pow(log2(1 + s.m[IM_COLOURS]) / 2 - log2(1 + IB.st[i].m[IM_COLOURS]) / 2, 2) + pow((s.m[IM_CONTRAST] - IB.st[i].m[IM_CONTRAST]) / 20, 2) +
+                       pow((s.luma - IB.st[i].luma) / 60, 2) + pow((s.n - IB.st[i].n) / 80.0, 2);
+            if (nb == 5 && d >= bd[4]) continue;
+            int j = nb < 5 ? nb++ : 4;
+            while (j > 0 && bd[j - 1] > d) { bd[j] = bd[j - 1]; best[j] = best[j - 1]; j--; }
+            bd[j] = d; best[j] = i;
+        }
+        sappend(o, "    nearest vanilla items by these numbers: ");
+        for (int i = 0; i < nb; i++) sappend(o, "%s%s", i ? ", " : "", IB.name[best[i]]);
+        sappend(o, "\n");
+    }
+    return bad;
+}
+
+/* texture palette: the colours of a texture as ramps (hue families, dark to light), with
+   the ones that mostly sit on the silhouette edge marked (o) */
+static void palette_of(Str *o, Tex *t) {
+    int ox, oy;
+    frame_xy(t, 0, &ox, &oy);
+    int w = t->fw, h = t->fh, stride = t->w;
+    const uint32_t *px = t->px + (size_t)oy * t->w + ox;
+    enum { MAXC = 512 };
+    uint32_t col[MAXC];
+    int cnt[MAXC], edge[MAXC], nc = 0, opaque = 0;
+#define OPQ(x, y) ((x) >= 0 && (y) >= 0 && (x) < w && (y) < h && (px[(size_t)(y) * stride + (x)] >> 24) >= 128)
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            if (!OPQ(x, y)) continue;
+            opaque++;
+            uint32_t c = px[(size_t)y * stride + x] & 0xffffff;
+            int k = 0;
+            while (k < nc && col[k] != c) k++;
+            if (k == nc) { if (nc == MAXC) continue; col[nc] = c; cnt[nc] = 0; edge[nc] = 0; nc++; }
+            cnt[k]++;
+            if (!OPQ(x + 1, y) || !OPQ(x - 1, y) || !OPQ(x, y + 1) || !OPQ(x, y - 1)) edge[k]++;
+        }
+#undef OPQ
+    int transparent = opaque < w * h;
+    sappend(o, "%s  %dx%d, %d colours\n", t->id, w, h, nc);
+    /* hue families: greys (low saturation) and 12 hue buckets */
+    double hue[MAXC], sat[MAXC], lum[MAXC];
+    for (int i = 0; i < nc; i++) {
+        double r = (col[i] >> 16 & 255) / 255.0, g = (col[i] >> 8 & 255) / 255.0, b = (col[i] & 255) / 255.0;
+        double mx = fmax(r, fmax(g, b)), mn = fmin(r, fmin(g, b)), d = mx - mn, hh = 0;
+        if (d > 1e-9) hh = mx == r ? fmod((g - b) / d + 6, 6) : mx == g ? (b - r) / d + 2 : (r - g) / d + 4;
+        hue[i] = hh * 60;
+        sat[i] = mx > 1e-9 ? d / mx : 0;
+        lum[i] = luma_of(col[i]);
+    }
+    static const char *HN[13] = {"red", "orange", "yellow", "lime", "green", "teal", "cyan", "azure", "blue", "violet", "magenta", "pink", "grey"};
+    for (int fam = 0; fam < 13; fam++) {
+        int idx[MAXC], m = 0;
+        for (int i = 0; i < nc; i++) {
+            int f = sat[i] < 0.15 || lum[i] < 18 ? 12 : (int)fmod(hue[i] + 15, 360) / 30;
+            if (f == fam) idx[m++] = i;
+        }
+        if (!m) continue;
+        for (int i = 1; i < m; i++) for (int j = i; j > 0 && lum[idx[j]] < lum[idx[j - 1]]; j--) { int x = idx[j]; idx[j] = idx[j - 1]; idx[j - 1] = x; }
+        sappend(o, "  %-8s", HN[fam]);
+        for (int i = 0; i < m; i++) {
+            int k = idx[i];
+            sappend(o, " #%06x x%d%s", col[k], cnt[k], transparent && edge[k] * 2 > cnt[k] ? "(o)" : "");
+        }
+        sappend(o, "\n");
+    }
 }
 
 /* texel density: texture pixels per block along each face axis; vanilla keeps 16 */
@@ -3068,8 +4365,10 @@ static void cmd_lint(Reply *r, char **a, int n) {
         else if (faces) sappend(&r->data, "  all faces within 14..18 px/block\n");
         sappend(&r->data, "\n");
     }
+    vanilla_baseline();
+    item_baseline();
     if (textures.n) {
-        sappend(&r->data, "texture style vs %d vanilla 16px block textures (flag = outside vanilla p5..p95)\n", VB.n);
+        sappend(&r->data, "texture style vs %d vanilla 16px block textures; item/ sprites vs %d vanilla item sprites\n  (flag = outside vanilla p5..p95)\n", VB.n, IB.n);
         sappend(&r->data, "%s", styl.buf);
     }
     if (what) sappend(&r->line, "ok %s: %d/%d faces off 16 px/block; %d/%d textures off-style", what, off, faces, nstyle_off, ntex);
@@ -3173,6 +4472,18 @@ static void cmd_texture_v3(Reply *r, char **a, int n) {
         r->has_data = 1;
         int f = style_line(&r->data, t, 1);
         sappend(&r->line, "ok %s", f == 0 ? "vanilla-like" : f == 1 ? "check" : "off-style");
+        return;
+    }
+    if (!strcmp(sub, "palette")) {
+        if (n < 3) ERR("usage: texture palette ID ...");
+        r->has_data = 1;
+        for (int i = 2; i < n; i++) {
+            Tex *t = tex_arg(r, a[i]);
+            if (!t) return;
+            if (!t->src) ERR("texture %s not found", a[i]);
+            palette_of(&r->data, t);
+        }
+        sappend(&r->line, "ok %d texture%s", n - 2, n == 3 ? "" : "s");
         return;
     }
     if (!strcmp(sub, "resize")) {
@@ -4043,15 +5354,33 @@ static void check_model_file(Chk *c, const char *file, const char *id, J *j, Lis
             J *d = ds->items[i];
             static const char *TR[] = {"rotation", "translation", "scale", NULL};
             for (int k = 0; TR[k]; k++) if (jget(d, TR[k]) && !num3(jget(d, TR[k]), -1e9, 1e9)) ck(c, 2, file, "display %s: %s must be 3 numbers", ds->keys[i], TR[k]);
+            if (num3(jget(d, "translation"), -1e9, 1e9) && !num3(jget(d, "translation"), -80, 80)) ck(c, 1, file, "display %s: translation beyond +-80 is clamped to 80 (5 blocks)", ds->keys[i]);
+            if (num3(jget(d, "scale"), -1e9, 1e9) && !num3(jget(d, "scale"), -4, 4)) ck(c, 1, file, "display %s: scale beyond +-4 is clamped to 4", ds->keys[i]);
         }
 }
 
 /* a model the game bakes (used by a blockstate or item): every face texture must resolve */
+static int chk_vanilla;
 static void check_baked_model(Chk *c, const char *from, const char *mid, int code_drawn) {
     RModel m;
     if (resolve_model(mid, &m, NULL)) { ck(c, 2, from, "model %s: %s", mid, m.err); rmodel_free(&m); return; }
     if (m.generated) {
         if (!jget(m.textures, "layer0")) ck(c, 2, from, "model %s: item/generated without layer0", mid);
+        /* textured items are 16x16 sprites (vanilla's only exceptions: the 32x32 spear in-hand sprites) */
+        for (int k = 0; k < m.textures->n && !chk_vanilla; k++) {
+            if (strncmp(m.textures->keys[k], "layer", 5) || m.textures->items[k]->t != J_STR) continue;
+            const char *tid = m.textures->items[k]->str;
+            RId tr;
+            char key[600];
+            if (tid[0] == '#' || rid_parse(tid, &tr, "block")) continue;
+            rid_str(&tr, key, sizeof key);
+            Tex *t = tex_get(key);
+            if (!t->src) continue;
+            if (t->fw != 16 || t->fh != 16) ck(c, 2, from, "model %s: %s = %s is %dx%d per frame; textured items are 16x16", mid, m.textures->keys[k], key, t->fw, t->fh);
+            int partial = 0;
+            for (int q = 0; q < t->w * t->h; q++) { unsigned al = t->px[q] >> 24; if (al && al < 255) partial++; }
+            if (partial) ck(c, 1, from, "model %s: %s has %d half-transparent pixels; vanilla item sprites use only alpha 0 and 255 (half alpha draws the whole item translucent)", mid, key, partial);
+        }
     } else if (!m.entity) {
         if ((!m.elements || !m.elements->n) && !code_drawn && !strstr(mid, "air"))
             ck(c, 0, from, "model %s has no elements: draws nothing unless code renders the block (block entity, fluid)", mid);
@@ -4194,7 +5523,7 @@ static void check_blockstate(Chk *c, const char *file, const char *ns, const cha
         RId r;
         char p[PATH_MAX];
         if (!rid_parse(id, &r, NULL) && !res_find("items", &r, ".json", p, sizeof p, NULL))
-            ck(c, 1, file, "no items/%s.json: if the block has an item, it shows as missing in inventories", name);
+            ck(c, 1, file, "no items/%s.json: choose how its item looks (cube item block %s:%s block|flat), or say it has no item", name, ns, name);
     }
     if (want_lang) {
         char key[700];
@@ -4270,6 +5599,7 @@ static void check_texture(Chk *c, const char *file, const char *png) {
 
 static void cmd_check(Reply *r, char **a, int n) {
     int vanilla = take_flag(a, &n, "--vanilla");
+    chk_vanilla = vanilla;
     atlas_load();
     const char *root = vanilla ? S.vanilla : S.project;
     Chk c = {{0}, 0, 0, 0, 0};
@@ -4428,6 +5758,199 @@ static void cmd_check(Reply *r, char **a, int n) {
     list_free(&baked); list_free(&texrefs); list_free(&projtex); list_free(&models); list_free(&nss);
 }
 
+/* --------------------------------------------------------- item renders */
+
+static void blit_tex(uint32_t *px, int w, int h, Tex *t, int dx, int dy, int scale, int invert) {
+    if (!t || !t->src) return;
+    TexFrame fr = tex_frame(t, 0);
+    for (int y = 0; y < t->fh * scale; y++)
+        for (int x = 0; x < t->fw * scale; x++) {
+            int X = dx + x, Y = dy + y;
+            if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
+            uint32_t c = fr.a[(size_t)(y / scale) * fr.stride + x / scale];
+            float a = (c >> 24) / 255.0f;
+            if (a <= 0) continue;
+            uint32_t *d = &px[(size_t)Y * w + X];
+            if (invert) { /* the crosshair's blend: src * (1 - dst) + dst * (1 - src) */
+                uint32_t o = 0xff000000u;
+                for (int s = 0; s < 24; s += 8) {
+                    float sc = ((c >> s) & 255) / 255.0f * a, dc = ((*d >> s) & 255) / 255.0f;
+                    float v = sc * (1 - dc) + dc * (1 - sc);
+                    o |= (uint32_t)(v * 255 + 0.5f) << s;
+                }
+                *d = o;
+            } else *d = blend(*d, c, a);
+        }
+}
+
+static int gui_scale_for(int w, int h) {
+    int s = 1;
+    while ((s + 1) * 320 <= w && (s + 1) * 240 <= h) s++;
+    return s;
+}
+
+/* the item's GUI icon at 16*scale px, composited where something was drawn */
+static void draw_icon(uint32_t *px, int w, int h, int dx, int dy, int scale) {
+    __typeof__(show) keep = show;
+    show.ictx = CX_GUI;
+    scene_rebuild();
+    Camera pc = S.cam;
+    S.cam = item_cam;
+    Target t;
+    if (target_alloc(&t, 16 * scale, 16 * scale)) {
+        render(&t, cur_tick());
+        for (int y = 0; y < t.h; y++)
+            for (int x = 0; x < t.w; x++) {
+                int X = dx + x, Y = dy + y;
+                if (t.zb[(size_t)y * t.w + x] > 0 && X >= 0 && Y >= 0 && X < w && Y < h) px[(size_t)Y * w + X] = t.px[(size_t)y * t.w + x];
+            }
+    }
+    target_free(&t);
+    S.cam = pc;
+    show = keep;
+}
+
+static void draw_slot(uint32_t *px, int w, int h, int x0, int y0, int s) {
+    /* an inventory slot: 18x18, dark top-left edge, light bottom-right */
+    for (int y = 0; y < 18 * s; y++)
+        for (int x = 0; x < 18 * s; x++) {
+            int X = x0 + x, Y = y0 + y, gx = x / s, gy = y / s;
+            if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
+            uint32_t c = 0xff8b8b8bu;
+            if ((gx == 0 && gy < 17) || (gy == 0 && gx < 17)) c = 0xff373737u;
+            else if ((gx == 17 && gy > 0) || (gy == 17 && gx > 0)) c = 0xffffffffu;
+            px[(size_t)Y * w + X] = c;
+        }
+}
+
+/* one context at w x h into px (fully drawn: scene, item, HUD) */
+static void render_item_ctx(uint32_t *px, int w, int h, int cx, int hud) {
+    show.ictx = cx;
+    if (cx == CX_GUI) {
+        for (size_t i = 0; i < (size_t)w * h; i++) px[i] = 0xffc6c6c6u;
+        int big = h * 2 / 3 / 18;
+        if (big > 10) big = 10;
+        if (big < 2) big = 2;
+        int x = 10, yb = h - 10;
+        static const int sc[3] = {1, 2, 4};
+        for (int i = 0; i < 3; i++) {
+            int s = sc[i];
+            draw_slot(px, w, h, x, yb - 18 * s, s);
+            draw_icon(px, w, h, x + s, yb - 17 * s, s);
+            char lb[16];
+            snprintf(lb, sizeof lb, "x%d", s);
+            draw_text(px, w, h, x, yb - 18 * s - FONT_H - 2, lb, 0x404040);
+            x += 18 * s + 12;
+        }
+        draw_slot(px, w, h, x, yb - 18 * big, big);
+        draw_icon(px, w, h, x + big, yb - 17 * big, big);
+        char lb[16];
+        snprintf(lb, sizeof lb, "x%d", big);
+        draw_text(px, w, h, x, yb - 18 * big - FONT_H - 2, lb, 0x404040);
+        return;
+    }
+    scene_rebuild();
+    Camera pc = S.cam;
+    uint32_t pbg = S.bg;
+    S.cam = item_cam;
+    S.bg = 0xb3cfff;
+    uint32_t ptint = S.tint;
+    S.tint = 0x91bd59; /* plains grass, like a superflat world */
+    Target t;
+    if (target_alloc(&t, w, h)) {
+        render(&t, cur_tick());
+        /* daytime sky: fog colour at the horizon, sky colour above (sampled from the game) */
+        View vw;
+        cam_basis(&S.cam, &vw.right, &vw.up, &vw.back);
+        float f = (h * 0.5f) / tanf(rad(S.cam.fov) * 0.5f);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                size_t k = (size_t)y * w + x;
+                if (t.zb[k] > 0) continue;
+                V3 d = vnorm(vadd(vadd(vscale(vw.right, x + 0.5f - w * 0.5f), vscale(vw.up, h * 0.5f - y - 0.5f)), vscale(vw.back, -f)));
+                float el = asinf(d.y < -1 ? -1 : d.y > 1 ? 1 : d.y) * 180 / (float)M_PI;
+                float m = (el - 6) / 30;
+                m = m < 0 ? 0 : m > 1 ? 1 : powf(m, 0.7f);
+                t.px[k] = lerp_px(0xffb3cfffu, 0xff88b2ffu, m);
+            }
+        memcpy(px, t.px, sizeof(uint32_t) * (size_t)w * h);
+    }
+    S.tint = ptint;
+    target_free(&t);
+    S.cam = pc;
+    S.bg = pbg;
+    if (hud && (cx == CX_FPR || cx == CX_FPL)) {
+        int s = gui_scale_for(w, h);
+        int x0 = w / 2 - 91 * s, y0 = h - 22 * s;
+        blit_tex(px, w, h, tex_get("minecraft:gui/sprites/hud/hotbar"), x0, y0, s, 0);
+        int slot = cx == CX_FPL ? -1 : 0;
+        if (slot == 0) {
+            draw_icon(px, w, h, x0 + 3 * s, y0 + 3 * s, s);
+            blit_tex(px, w, h, tex_get("minecraft:gui/sprites/hud/hotbar_selection"), x0 - s, y0 - s, s, 0);
+        } else { /* offhand slot left of the hotbar */
+            Tex *oh = tex_get("minecraft:gui/sprites/hud/hotbar_offhand_left");
+            int ox = x0 - 29 * s, oy = h - 23 * s;
+            blit_tex(px, w, h, oh, ox, oy, s, 0);
+            draw_icon(px, w, h, ox + 3 * s, oy + 4 * s, s);
+            blit_tex(px, w, h, tex_get("minecraft:gui/sprites/hud/hotbar_selection"), x0 - s, y0 - s, s, 0);
+        }
+        Tex *ch = tex_get("minecraft:gui/sprites/hud/crosshair");
+        blit_tex(px, w, h, ch, (w - 15 * s) / 2, (h - 15 * s) / 2, s, 1);
+    }
+}
+
+static void render_item(Reply *r, char **a, int n) {
+    /* render item PATH NAME [--contexts a,b|all] [--size WxH] [--no-hud] */
+    char *cs = take_opt(a, &n, "--contexts"), *sz = take_opt(a, &n, "--size");
+    int nohud = take_flag(a, &n, "--no-hud");
+    if (!cs) cs = take_opt(a, &n, "--context");
+    if (n != 4 || a[2][0] != '/') ERR("usage: render item PATH NAME [--contexts all|C1,C2,...] [--size WxH] [--no-hud]");
+    int list[NCX], nl = 0;
+    if (!cs || !strcmp(cs, "all")) {
+        static const int ALL[] = {CX_FPR, CX_FPL, CX_TPR, CX_TPL, CX_GUI, CX_GROUND, CX_FIXED, CX_HEAD};
+        for (int i = 0; i < 8; i++) list[nl++] = ALL[i];
+    } else {
+        char b[512];
+        snprintf(b, sizeof b, "%s", cs);
+        for (char *t = strtok(b, ","); t; t = strtok(NULL, ",")) {
+            int c = cx_parse(t);
+            if (c < 0) ERR("unknown context %s (gui firstperson firstperson_lefthand thirdperson thirdperson_lefthand ground fixed head)", t);
+            if (nl < NCX) list[nl++] = c;
+        }
+    }
+    int w = nl == 1 ? 854 : 640, h = nl == 1 ? 480 : 360;
+    if (sz && (sscanf(sz, "%dx%d", &w, &h) != 2 || w < 64 || h < 64 || w > 4096 || h > 4096)) ERR("--size WxH (64..4096)");
+    RId rid;
+    if (rid_parse(a[3], &rid, NULL)) ERR("bad item id %s", a[3]);
+    __typeof__(show) prev = show;
+    Camera pcam = S.cam;
+    show.kind = SHOW_ITEM;
+    rid_str(&rid, show.id, sizeof show.id);
+    show.nprops = 0;
+    int cols = nl < 4 ? nl : 4, rows = (nl + cols - 1) / cols, lab = nl == 1 ? 0 : FONT_H + 6;
+    Sheet sh;
+    if (sheet_new(&sh, cols * w, rows * (h + lab))) { show = prev; ERR("out of memory"); }
+    uint32_t *cell = malloc(sizeof(uint32_t) * (size_t)w * h);
+    r->has_data = 1;
+    for (int i = 0; i < nl; i++) {
+        render_item_ctx(cell, w, h, list[i], !nohud);
+        int x = (i % cols) * w, y = (i / cols) * (h + lab);
+        sheet_blit(&sh, cell, w, h, x, y);
+        if (lab) draw_text(sh.px, sh.w, sh.h, x + 4, y + h + 3, CTXN[list[i]], 0xd8d8d8);
+        show.ictx = list[i];
+        scene_rebuild();
+        sappend(&r->data, "%s: %s%s%s\n", CTXN[list[i]], scene_desc, scene_note.len ? "; note: " : "", scene_note.len ? scene_note.buf : "");
+    }
+    free(cell);
+    show = prev;
+    S.cam = pcam;
+    scene_rebuild();
+    int rc = png_write(a[2], sh.px, sh.w, sh.h, 0);
+    free(sh.px);
+    if (rc) ERR("cannot write %s", a[2]);
+    sappend(&r->line, "ok %s: %d view%s of %s (%dx%d)", a[2], nl, nl == 1 ? "" : "s", show.id[0] ? a[3] : a[3], sh.w, sh.h);
+}
+
 static void state_report(Reply *r) {
     sappend(&r->line, "ok pos %.4g %.4g %.4g rot %.4g %.4g %.4g fov %.4g", S.cam.pos.x, S.cam.pos.y, S.cam.pos.z,
             S.cam.yaw, S.cam.pitch, S.cam.roll, S.cam.fov);
@@ -4492,7 +6015,7 @@ static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
     else if (!strcmp(c, "camera")) cmd_camera(r, a, n);
     else if (!strcmp(c, "show")) cmd_show(r, a, n);
     else if (!strcmp(c, "texture") && n >= 2 && !strcmp(a[1], "timeline")) texture_timeline(r, a, n);
-    else if (!strcmp(c, "texture") && n >= 2 && (!strcmp(a[1], "stats") || !strcmp(a[1], "resize") || !strcmp(a[1], "quantize")))
+    else if (!strcmp(c, "texture") && n >= 2 && (!strcmp(a[1], "stats") || !strcmp(a[1], "resize") || !strcmp(a[1], "quantize") || !strcmp(a[1], "palette")))
         cmd_texture_v3(r, a, n);
     else if (!strcmp(c, "texture")) cmd_texture(r, a, n, payload, plen);
     else if (!strcmp(c, "pixel")) cmd_pixel(r, a, n);
@@ -4518,9 +6041,11 @@ static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
         } else ERR("usage: block list [FILTER] | block get NAME");
     }
     else if (!strcmp(c, "export")) cmd_export(r, a, n);
+    else if (!strcmp(c, "item")) cmd_item(r, a, n);
     else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "states")) render_states(r, a, n);
     else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "ticks")) render_ticks(r, a, n);
     else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "gif")) render_gif(r, a, n);
+    else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "item")) render_item(r, a, n);
     else if (!strcmp(c, "render")) cmd_render(r, a, n);
     else if (!strcmp(c, "check")) cmd_check(r, a, n);
     else if (!strcmp(c, "anim")) {
@@ -4947,7 +6472,7 @@ static int abs_arg(char *out, size_t n, const char *arg) {
 }
 
 static int opt_has_value(const char *o) {
-    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", NULL};
+    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--context", "--contexts", "--size", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", "--display", "--flat", "--model", "--item", "--item-model", NULL};
     for (int k = 0; v[k]; k++) if (!strcmp(o, v[k])) return 1;
     return 0;
 }
@@ -4963,7 +6488,7 @@ static int is_path_arg(int argc, char **argv, int i) {
         pos++;
     }
     i = pos;
-    if (!strcmp(c, "render")) return (!strcmp(s, "states") || !strcmp(s, "ticks") || !strcmp(s, "gif")) ? i == 2 : i == 1;
+    if (!strcmp(c, "render")) return (!strcmp(s, "states") || !strcmp(s, "ticks") || !strcmp(s, "gif") || !strcmp(s, "item")) ? i == 2 : i == 1;
     if (!strcmp(c, "texture") && !strcmp(s, "timeline")) return i == 3;
     if (!strcmp(c, "project") || !strcmp(c, "assets")) return i == 1;
     if (!strcmp(c, "export")) return i == 2 && strncmp(argv[i - 1], "--", 2);
@@ -5186,7 +6711,9 @@ static void usage(FILE *f) {
         "  show                              what is shown (+ notes on missing things)\n"
         "  show block NAME [PROP=VAL ...]    via its blockstate: show block oak_stairs facing=east,shape=outer_left\n"
         "  show model ID [--x DEG --y DEG]   one model, optionally rotated like a variant\n"
-        "  show item NAME                    via items/NAME.json (item models, extruded sprites)\n"
+        "  show item NAME [--context C] [--left]   via items/NAME.json; C (gui, firstperson|fp,\n"
+        "                                    thirdperson|tp, ground, fixed|frame, head, on_shelf)\n"
+        "                                    shows it where players see it; without C, the bare model\n"
         "  render PATH [W H] [--tick T]      write the view as PNG (T = game ticks, 20/s)\n"
         "  anim [play|pause|tick T|speed X]  animation clock\n"
         "  render states PATH NAME [PROP=VAL ...] [--vary P1,P2 | --vary P=a|b,...] [--cell PX]\n"
@@ -5218,6 +6745,29 @@ static void usage(FILE *f) {
         "      Weighted random variants are mixed by position (a single show block shows the first).\n"
         "      --light N: block light the placement emits (Java luminance; not in model files)\n"
         "\n"
+        "Items (items/NAME.json + models/item/; `cube style` has the sprite rules):\n"
+        "  item presets                      how items are held: generated, handheld, rod, mace, bow,\n"
+        "                                    crossbow, horn, brush, block, spyglass, trident, pistol, rifle\n"
+        "  item new ID flat [TEXTURE ...] [--display PRESET]   a textured item: 16x16 sprites\n"
+        "      (layer0, layer1, ...; default NS:item/NAME) extruded 1 px like vanilla; a missing\n"
+        "      sprite is created blank to paint. Default preset generated\n"
+        "  item new ID model MODEL [--flat TEXTURE] [--display PRESET]   a 3D item (write MODEL\n"
+        "      first with model set); --flat: the sprite in the inventory, on the ground and in\n"
+        "      frames, the 3D model only when held or worn (like the spyglass and trident)\n"
+        "  item block NAME block [--model MODEL] | item block NAME flat [TEXTURE]\n"
+        "      a block's item: its block model (fences: their inventory model) or a sprite (doors)\n"
+        "  item display ID PRESET            switch how it is held\n"
+        "  item display ID CONTEXT [rotation=X,Y,Z] [translation=X,Y,Z] [scale=S|X,Y,Z]\n"
+        "      edit one context in the model that context draws (translation in pixels, clamped\n"
+        "      to 80; scale to 4). The game mirrors lefthand slots (translation x, rotation y, z\n"
+        "      negated), so an item that must point forward in both hands needs its own values\n"
+        "  item get ID                       per context: models drawn, display values, gui_light\n"
+        "  render item PATH NAME [--contexts all|C,...] [--size WxH] [--no-hud]   the item where\n"
+        "      players see it: first person with the hotbar, third person on a player, inventory\n"
+        "      slots (x1 x2 x4 x10), on the ground, in a frame, on the head. Checked against the\n"
+        "      26.3 game: first person, inventory, frame, ground and third person match it\n"
+        "      (first person uses the hand fov 70 whatever the player's fov setting)\n"
+        "\n"
         "Style (cube style: how vanilla textures look, as rules and numbers):\n"
         "  lint [--all]                      texel density of every face + texture style, for\n"
         "                                    what is shown (project parts; --all adds vanilla)\n"
@@ -5226,6 +6776,8 @@ static void usage(FILE *f) {
         "  texture resize ID W H             per frame (box filter down, nearest up)\n"
         "  texture quantize ID N [--palette-from TEX]   N colours (median cut), or N picked\n"
         "                                    from another texture's colours\n"
+        "  texture palette ID ...            colours as ramps by hue, dark to light, with counts;\n"
+        "                                    (o) = mostly on the outline. Borrow a vanilla item's ramp\n"
         "\n"
         "Check (the strict pass before handing over):\n"
         "  check [NS ...] [--vanilla]        every project model, blockstate, item, texture and\n"
@@ -5262,11 +6814,14 @@ static void usage(FILE *f) {
         "      an irregular flicker (default: 3 cycles, at least 10 s)\n"
         "\n"
         "Export:\n"
-        "  export MODEL_ID [DIR] [--like VANILLA_BLOCK] [--name BLOCK]\n"
+        "  export MODEL_ID [DIR] --item block|flat[:TEXTURE]|none [--item-model M] [--like VANILLA_BLOCK]\n"
+        "         [--name BLOCK]\n"
         "      writes assets/NS/blockstates/BLOCK.json and assets/NS/items/BLOCK.json (DIR\n"
         "      defaults to the project; with a DIR the model, project parents and textures\n"
         "      are copied too). --like oak_stairs copies that blockstate and creates our\n"
-        "      inner/outer/... models from the vanilla ones with our textures.\n"
+        "      inner/outer/... models from the vanilla ones with our textures (and its item, so\n"
+        "      --like oak_fence gets the fence's inventory model). --item is required: the\n"
+        "      block model, a flat 16x16 sprite (default NS:item/BLOCK), or no item.\n"
         "  batch                             stdin lines are commands; one reply each\n"
         "  brief                             the standing brief for modelling work (no server needed)\n"
         "  style                             the vanilla texture style guide (no server needed)\n"
@@ -5321,6 +6876,26 @@ static void style_guide(void) {
         "8. Tiling: a block that builds walls/floors must tile seamlessly and should not\n"
         "   show a strong feature that repeats every block (the grid becomes obvious).\n"
         "   Check with a 4x3 wall: scene fill 0 0 0 3 2 0 block mymod:my_wall.\n"
+        "\n"
+        "Items (textures/item sprites; numbers from vanilla's 823 16x16 item sprites):\n"
+        "\n"
+        "1. 16x16, always; alpha only 0 or 255 (vanilla has no half-transparent item pixel).\n"
+        "   The game extrudes the sprite 1 px deep; every opaque edge becomes a side face.\n"
+        "2. A dark outline: 93% (median) of silhouette pixels are darker than the pixel just\n"
+        "   inside. It is the same hue as the fill (94%), about 0.6x its lightness, almost\n"
+        "   never black (1%). Inner outlines separate parts (blade from guard, wood from metal).\n"
+        "3. Lit from the top left: lighter pixels on top-left edges, darker bottom-right\n"
+        "   (sword blades, ingots, gems). Highlights are 1-3 single pixels, often white-ish.\n"
+        "4. Few colours: median 10 (p5..p95: 5..18), one short ramp per material.\n"
+        "   Reuse vanilla's ramps: `texture palette minecraft:item/iron_ingot` and then\n"
+        "   `texture quantize ID N --palette-from minecraft:item/iron_ingot`. Ramps worth\n"
+        "   borrowing: iron_ingot (steel, guns), netherite_ingot (dark metal), gold_ingot,\n"
+        "   copper_ingot, stick and wooden_sword (wood handles, stocks), leather, string,\n"
+        "   flint, coal, diamond, emerald, redstone, amethyst_shard, blaze_rod.\n"
+        "5. The silhouette fills about half the sheet (median 132 of 256 pixels opaque) and\n"
+        "   reads at 16 px: one clear shape, details of 1-2 px, no text.\n"
+        "6. Long things lie diagonally (tip to the top right) for tools and weapons that the\n"
+        "   handheld preset holds; guns for the pistol/rifle presets point right, horizontal.\n"
         "\n"
         "Check it the way a player sees it:\n"
         "  scene fill -3 -1 -3 3 -1 3 block stone          floor\n"

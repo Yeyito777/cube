@@ -1,4 +1,4 @@
-# cube brief: Minecraft blocks that look vanilla, made without running the game
+# cube brief: Minecraft blocks and items that look vanilla, made without running the game
 
 Read this before any Minecraft modelling or texturing done with cube. It is the standing
 brief: the quality bar, the workflow and the lessons that made it work. A task only needs
@@ -7,7 +7,7 @@ to say what to build; everything here applies unless the task says otherwise.
 
 ## The bar
 
-Your blocks must look like they belong in vanilla Minecraft. Put next to vanilla blocks,
+Your blocks and items must look like they belong in vanilla Minecraft. Put next to vanilla blocks,
 nobody should be able to tell they are modded from their art style: the same pixel scale
 on every face, the same kind of palette, shading and texture style as vanilla. They must
 still read clearly as what they depict. They are judged in a real world, next to vanilla
@@ -97,6 +97,38 @@ gravel or TV static, a detail repeated on every block, faces too dark, wrong pix
 - **Small rotated details** (valve spokes, gauge needles) are fine at any angle in 26.x;
   give them their own uv region at 16 px/block like everything else.
 
+## Items
+
+Every item is a choice, made explicitly; `cube item presets` lists how items can be held.
+
+- **Blocks:** each block's item is either its block model (stone, stairs; fences and walls
+  use an inventory model) or a flat sprite (doors, kelp, lanterns). `export` requires
+  `--item block|flat|none`, and `cube item block NAME block|flat` sets it later.
+- **Textured items** are 16x16 sprites, no exceptions, extruded 1 px by the game:
+  `cube item new ID flat [TEXTURE] --display PRESET`. Follow `cube style` (the Items part):
+  a same-hue dark outline, light from the top left, about 10 colours, alpha only 0/255.
+  Start from a vanilla item of the same material: `cube texture palette
+  minecraft:item/iron_ingot` gives its ramp, and `texture quantize ID N --palette-from`
+  pulls a draft into it.
+- **3D items:** write the model (elements, like a block model) and pick how it is held:
+  `cube item new ID model MODEL --display PRESET`. Add `--flat TEXTURE` to show a sprite in
+  the inventory, on the ground and in frames, and the 3D model only in the hands (vanilla's
+  spyglass and trident work this way). Each preset expects the model in a set pose (see
+  `item presets`): guns in side profile facing south, barrel to +X, sights up (pistols 16 px
+  long, rifles 32 px from x -8 to 24); tridents and staffs upright, tip up, y -15..16,
+  centred on x 8, z 8; tools like the sprite, diagonally in the XY plane.
+- **Look at every context:** `cube render item PATH NAME` draws first person with the
+  hotbar (both hands), third person on a player, inventory slots at 1x-10x, the ground, an
+  item frame and the head. First person, inventory, frame, ground and third person were
+  checked pixel by pixel against the game. Judge first person hardest, since it is on screen
+  the whole time an item is held: the item sits in the lower right, does not cover the
+  crosshair, and things that aim point at it. Fine-tune with `cube item display ID CONTEXT
+  rotation=... translation=... scale=...` and render again. `cube item get ID` shows what
+  each context draws and with which values.
+- **The left hand is mirrored by the game** (translation x, rotation y and z negated). An
+  item that must point forward in either hand (a gun) needs its own lefthand values; the
+  presets already have them. Always look at both hands.
+
 ## What cube does not do, and what to use instead
 
 - **Block logic** (connections, shapes chosen in code): cube shows blockstates and
@@ -106,8 +138,13 @@ gravel or TV static, a detail repeated on every block, faces too dark, wrong pix
   map). Registering test blocks needs the frozen block registry unlocked by reflection.
   The test also knows the block's real property values, which `cube check` can only
   infer from the blockstate file.
-- **Particles, sounds, inventory icons, the exact random-variant choice**: not shown.
+- **Particles, sounds, the exact random-variant choice**: not shown.
   Say so in your report rather than guessing.
+- **Item behaviour in code:** arm poses (aiming a charged crossbow, two-handed holds),
+  swing, equip and use animations, recoil, the enchantment glint. cube shows the resting
+  hold; for `condition`/`select`/`range_dispatch` item definitions it shows the fallback
+  and says so in its notes. Code-drawn items (chests, banners, shields, beds, heads) show
+  only their base model; the trident is drawn.
 
 ## Handing over
 
