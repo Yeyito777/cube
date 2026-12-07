@@ -21,7 +21,7 @@ typedef struct {
     int src;
     char tex[300], glow[300];
     int tw, th, translucent;
-    float scale, shadow, hit_w, hit_h;
+    float scale, shadow, hit_w, hit_h, eye;
     int has_hit;
     EPart *p; int np;
     ECube *c; int nc;
@@ -62,7 +62,7 @@ static int jvec(const J *j, float *out, int n, float def) {
 
 static const char *const EPART_KEYS[] = {"pivot", "rotation", "scale", "cubes", "children", NULL};
 static const char *const ECUBE_KEYS[] = {"uv", "from", "size", "inflate", "mirror", "uv_scale", "faces", "name", NULL};
-static const char *const EMODEL_KEYS[] = {"texture", "texture_size", "glow", "translucent", "scale", "shadow", "hitbox", "parts", "animations", "layer", NULL};
+static const char *const EMODEL_KEYS[] = {"texture", "texture_size", "glow", "translucent", "scale", "shadow", "hitbox", "eye_height", "parts", "animations", "layer", NULL};
 
 static int ent_find_part(const EModel *m, const char *name) {
     for (int i = 0; i < m->np; i++) if (!strcmp(m->p[i].name, name)) return i;
@@ -72,7 +72,7 @@ static int ent_find_part(const EModel *m, const char *name) {
 static int ent_parse_part(EModel *m, const char *name, const J *pj, int parent, int depth) {
     if (!pj || pj->t != J_OBJ) { snprintf(m->err, sizeof m->err, "part %s: not an object", name); return -1; }
     if (strlen(name) >= 64) { snprintf(m->err, sizeof m->err, "part name too long: %s", name); return -1; }
-    if (ent_find_part(m, name) >= 0) ewarn(m, "part name %s used twice%s: animations reach only one of them", name, !strcmp(name, "root") ? " (root is the model itself)" : "");
+    if (ent_find_part(m, name) >= 0 && strcmp(name, "root")) ewarn(m, "part name %s used twice: animations reach only one of them", name);
     for (int i = 0; i < pj->n; i++) if (!key_in(pj->keys[i], EPART_KEYS)) ewarn(m, "part %s: unknown key \"%s\" (ignored)", name, pj->keys[i]);
     EGROW(m->p, m->np);
     int pi = m->np++;
@@ -176,6 +176,8 @@ static int ent_parse(EModel *m, const J *j) {
         if (jvec(jget(j, "hitbox"), hb, 2, 0)) { snprintf(m->err, sizeof m->err, "hitbox is [width, height] in blocks"); return -1; }
         m->hit_w = hb[0]; m->hit_h = hb[1]; m->has_hit = 1;
     }
+    /* where the game samples its light (getLightProbePosition = the eyes); LivingEntity default 0.85 x height */
+    m->eye = (float)jnum(jget(j, "eye_height"), m->has_hit ? m->hit_h * 0.85f : 1.62f);
     J *ps = jget(j, "parts");
     if (!ps || ps->t != J_OBJ) { snprintf(m->err, sizeof m->err, "needs \"parts\": {NAME: {pivot, rotation, cubes, children}}"); return -1; }
     /* part 0 is the model root itself: animations may target it as "root" (ModelPart.createPartLookup) */
@@ -206,6 +208,9 @@ static int ent_parse(EModel *m, const J *j) {
         a->ch0 = m->nch;
         for (int b = 0; bs && bs->t == J_OBJ && b < bs->n; b++) {
             int part = ent_find_part(m, bs->keys[b]);
+            if (part == 0)
+                for (int q = 1; q < m->np; q++)
+                    if (!strcmp(m->p[q].name, "root")) { ewarn(m, "animation %s: bone root moves the whole model (the game's lookup), not your part named root", a->name); break; }
             if (part < 0) { snprintf(m->err, sizeof m->err, "animation %s: no part named %s (the game throws on this)", a->name, bs->keys[b]); return -1; }
             J *bj = bs->items[b];
             for (int c = 0; bj && bj->t == J_OBJ && c < bj->n; c++) {
@@ -488,7 +493,7 @@ static void ent_light(void) {
         float b = 1;
         if (L.on && show.kind != SHOW_ITEM) {
             EModel *m = ent_get(pl->id);
-            float eye = (m->has_hit ? m->hit_h * 0.85f : 1.0f);
+            float eye = m->eye;
             int cx = (int)floorf(pl->x + 0.5f), cz = (int)floorf(pl->z + 0.5f);
             int cy = q->ekind == EK_SHADOW ? (int)floorf(pl->y + 0.5f) : (int)floorf(pl->y + eye + 0.5f);
             b = light_curve((float)cell_light(cx, cy, cz));
@@ -867,9 +872,10 @@ static void ent_info(Reply *r, const char *id) {
     if (t && t->src) sappend(o, ", file %dx%d", t->w, t->h);
     sappend(o, ")%s%s\n", m.glow[0] ? "  glow " : "", m.glow);
     if (lo.x < 1e8f)
-        sappend(o, "size\t%.2f wide x %.2f tall x %.2f long blocks at rest (x %.2f..%.2f, y %.2f..%.2f above the feet, z %.2f..%.2f; it faces +z)\n",
+        sappend(o, "size\t%.2f wide x %.2f tall x %.2f long blocks at rest (world x %.2f..%.2f, y %.2f..%.2f above the feet, z %.2f..%.2f standing at yaw 0, facing south +z; the model's front is its -z)\n",
                 hi.x - lo.x, hi.y, hi.z - lo.z, lo.x, hi.x, lo.y, hi.y, lo.z, hi.z);
     if (m.has_hit) sappend(o, "hitbox\t%.2f x %.2f blocks\n", m.hit_w, m.hit_h);
+    sappend(o, "eyes\t%.2f blocks up: the game lights the whole model by the block there (\"eye_height\"; default 0.85 x hitbox height)\n", m.eye);
     if (m.scale != 1 || m.shadow) sappend(o, "render\tscale %g shadow %g\n", m.scale, m.shadow);
     /* texture coverage */
     int used = 0;
@@ -1284,13 +1290,43 @@ static void cmd_entity(Reply *r, char **a, int n, const char *payload, size_t pl
         EModel m;
         memset(&m, 0, sizeof m);
         if (j->t != J_OBJ || ent_parse(&m, j)) { json_free(j); sappend(&r->line, "err %s", m.err[0] ? m.err : "not an object"); emodel_free(&m); return; }
+        /* cubes without "uv" keep the uv of the same part's same cube in the file being replaced,
+           so a regenerated model keeps its painted layout */
+        int kept = 0;
+        {
+            char e2[300];
+            J *old = ent_json(a[2], e2, sizeof e2);
+            if (old) {
+                J *np_ = jget(j, "parts"), *op = jget(old, "parts");
+                /* walk both trees by part name */
+                J *stack_n[256], *stack_o[256];
+                int sp = 0;
+                if (np_ && op) { stack_n[sp] = np_; stack_o[sp++] = op; }
+                while (sp) {
+                    J *nn = stack_n[--sp], *oo = stack_o[sp];
+                    for (int i = 0; nn->t == J_OBJ && i < nn->n; i++) {
+                        J *npart = nn->items[i], *opart = jget(oo, nn->keys[i]);
+                        if (!opart) continue;
+                        J *nc = jget(npart, "cubes"), *oc = jget(opart, "cubes");
+                        for (int k = 0; nc && oc && nc->t == J_ARR && oc->t == J_ARR && k < nc->n && k < oc->n; k++)
+                            if (!jget(nc->items[k], "uv") && jget(oc->items[k], "uv")) { jset(nc->items[k], "uv", jclone(jget(oc->items[k], "uv"))); kept++; }
+                        J *nch = jget(npart, "children"), *och = jget(opart, "children");
+                        if (nch && och && nch->t == J_OBJ && och->t == J_OBJ && sp < 256) { stack_n[sp] = nch; stack_o[sp++] = och; }
+                    }
+                }
+                if (!jget(j, "texture_size") && jget(old, "texture_size")) jset(j, "texture_size", jclone(jget(old, "texture_size")));
+                if (!jget(j, "texture") && jget(old, "texture")) jset(j, "texture", jclone(jget(old, "texture")));
+                json_free(old);
+            }
+        }
         char path[PATH_MAX], err[300];
         int rc = ent_write(a[2], j, path, sizeof path, err, sizeof err);
         json_free(j);
         if (rc) { emodel_free(&m); ERR("%s", err); }
         r->has_data = m.warn.len > 0;
         if (m.warn.len) sappend(&r->data, "%s", m.warn.buf);
-        sappend(&r->line, "ok %s: %d parts, %d cubes, %d animation%s%s", path, m.np - 1, m.nc, m.na, m.na == 1 ? "" : "s", m.warn.len ? " (warnings below)" : "");
+        sappend(&r->line, "ok %s: %d parts, %d cubes, %d animation%s%s%s", path, m.np - 1, m.nc, m.na, m.na == 1 ? "" : "s",
+                kept ? " (uvs kept from the old file for cubes without one)" : "", m.warn.len ? " (warnings below)" : "");
         emodel_free(&m);
         scene_rebuild();
         return;
@@ -1380,9 +1416,10 @@ static void render_entity(Reply *r, char **a, int n) {
     }
     __typeof__(show) prev = show;
     EPlace peshow = eshow;
-    int pplayer = eshow_player, plon = L.on;
+    int pplayer = eshow_player, plon = L.on, pfog = FOG.on, pgrid = S.grid;
+    uint32_t pbg = S.bg;
     Camera pcam = S.cam;
-    if (!lit) L.on = 0;
+    if (!lit) { L.on = 0; FOG.on = 0; S.bg = 0x3a3a3a; S.grid = 1; } /* a neutral studio, whatever the scene set */
     int lab = FONT_H + 8;
     Sheet sh;
     if (sheet_new(&sh, nv * cell, ni * (cell + lab))) { L.on = plon; ERR("out of memory"); }
@@ -1425,7 +1462,7 @@ static void render_entity(Reply *r, char **a, int n) {
     show = prev;
     eshow = peshow;
     eshow_player = pplayer;
-    L.on = plon;
+    L.on = plon; FOG.on = pfog; S.bg = pbg; S.grid = pgrid;
     S.cam = pcam;
     scene_rebuild();
     int rc = png_write(a[2], sh.px, sh.w, sh.h, 0);
