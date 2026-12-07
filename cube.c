@@ -2063,6 +2063,41 @@ static V3 quads_centre(int from, int to, float *miny) {
     return vscale(vadd(lo, hi), 0.5f);
 }
 
+/* first person: the lowest visible (non-transparent) point of quads [from,to) on screen,
+   as screen-heights above the bottom edge (negative: it runs off the bottom). The hand fov
+   is vertical, so this does not depend on the window's aspect. Camera at EYE facing -Z. */
+static float fp_low_edge(int from, int to, V3 eye) {
+    float th = tanf(rad(70) * 0.5f), low = 1e9f;
+    enum { G = 24 };
+    for (int i = from; i < to; i++) {
+        Quad *q = &quads[i];
+        Tex *t = q->tex;
+        const uint32_t *px = t && t->px ? frame_ptr(t, 0) : NULL;
+        for (int a = 0; a < G; a++)
+            for (int b = 0; b < G; b++) {
+                float u = (a + 0.5f) / G, v = (b + 0.5f) / G;
+                float w0 = (1 - u) * (1 - v), w1 = u * (1 - v), w2 = u * v, w3 = (1 - u) * v;
+                if (px) {
+                    float tu = w0 * q->uv[0][0] + w1 * q->uv[1][0] + w2 * q->uv[2][0] + w3 * q->uv[3][0];
+                    float tv = w0 * q->uv[0][1] + w1 * q->uv[1][1] + w2 * q->uv[2][1] + w3 * q->uv[3][1];
+                    int x = (int)floorf(tu * t->fw), y = (int)floorf(tv * t->fh);
+                    if (x < 0) x = 0;
+                    if (y < 0) y = 0;
+                    if (x >= t->fw) x = t->fw - 1;
+                    if (y >= t->fh) y = t->fh - 1;
+                    if (!(px[(size_t)y * t->w + x] >> 24)) continue;
+                }
+                V3 p = vadd(vadd(vscale(q->p[0], w0), vscale(q->p[1], w1)), vadd(vscale(q->p[2], w2), vscale(q->p[3], w3)));
+                float dz = eye.z - p.z;
+                if (dz < 0.02f) continue;
+                float ny = (p.y - eye.y) / dz / th; /* -1 = bottom edge */
+                if (ny + 1 < low) low = ny + 1;
+            }
+    }
+    return low > 0.5e9f ? 1e9f : low * 0.5f;
+}
+static float item_fp_low = 1e9f; /* last first-person build's fp_low_edge */
+
 static void item_build(void) {
     item_lights_init();
     int cx = show.ictx;
@@ -2111,6 +2146,7 @@ static void item_build(void) {
         item_parts(cx, p, l0, l1, &from, &to);
         cam.pos = eye;
         c = quads_centre(from, to, NULL);
+        item_fp_low = to > from ? fp_low_edge(from, to, eye) : 1e9f;
     } else if (cx == CX_TPR || cx == CX_TPL || cx == CX_HEAD) {
         M4 root = player_root(v3(0, 0.5f, 0), 0);
         ArmPose ra = {0, 0.05f}, la = {0, -0.05f};
@@ -2193,6 +2229,12 @@ static void item_build(void) {
     if (has) sappend(&d, "; display from %s", dt.from);
     else sappend(&d, "; no display transform (identity)");
     if (cx == CX_GUI) sappend(&d, "; gui_light %s", item_gui_front ? "front" : "side");
+    if ((cx == CX_FPR || cx == CX_FPL) && to > from) {
+        if (item_fp_low > 0.5e9f) sappend(&d, "; nothing visible (every pixel transparent?)");
+        else if (item_fp_low < 0) sappend(&d, "; runs off the bottom edge (%.0f%% of the screen height below it)", -item_fp_low * 100);
+        else sappend(&d, "; FLOATS: its lowest point is %.0f%% of the screen height above the bottom edge "
+                         "(vanilla items all run off the bottom, which hides the missing arm)", item_fp_low * 100);
+    }
     snprintf(scene_desc, sizeof scene_desc, "%s", d.buf);
     sfree(&d);
     list_free(&ids);
@@ -3394,15 +3436,15 @@ static const IPreset IPRESETS[] = {
      "\"gui\":{\"rotation\":[15,-25,-5],\"translation\":[-1.11,-2.21,-8.84],\"scale\":[0.65,0.65,0.65]},"
      "\"fixed\":{\"rotation\":[0,180,0],\"translation\":[2,-2,-1],\"scale\":[0.5,0.5,0.5]},"
      "\"ground\":{\"translation\":[2,1,0],\"scale\":[0.25,0.25,0.25]}}", NULL},
-    {"pistol", "both", NULL, NULL, "handguns (16 px long): side profile facing south, barrel to +X, grip under the back half; aimed at the crosshair",
-     GUN_SLOTS("[-2,2.5,-5]", "0.55", "[0,2.6,1.5]", "0.75")
+    {"pistol", "both", NULL, NULL, "handguns (16 px long): side profile facing south, barrel to +X, grip under the back half; aimed at the crosshair, grip running off the bottom edge",
+     GUN_SLOTS("[-1.5,1.6,-4]", "0.7", "[0,2.6,1.5]", "0.75")
      "\"gui\":{},\"ground\":{\"translation\":[0,2,0],\"scale\":[0.5,0.5,0.5]},\"fixed\":{\"rotation\":[0,180,0]},"
      "\"head\":{\"rotation\":[0,180,0],\"translation\":[0,13,7]}}", NULL},
-    {"rifle", "both", NULL, NULL, "long guns (3D: 32 px long, x -8..24; flat: a 16x16 sprite): side profile facing south, barrel to +X; shouldered, stock off the bottom right",
-     GUN_SLOTS("[-2,1.5,-4]", "0.55", "[0,3.6,1.2]", "0.6")
+    {"rifle", "both", NULL, NULL, "long guns (3D: 32 px long, x -8..24; flat: a 16x16 sprite): side profile facing south, barrel to +X; shouldered, stock and grip off the bottom edge",
+     GUN_SLOTS("[-2,0.5,-4]", "0.6", "[0,3.6,1.2]", "0.6")
      "\"gui\":{\"scale\":[0.5,0.5,0.5]},\"ground\":{\"translation\":[0,2,0],\"scale\":[0.35,0.35,0.35]},"
      "\"fixed\":{\"rotation\":[0,180,0],\"scale\":[0.5,0.5,0.5]},\"head\":{\"rotation\":[0,180,0],\"translation\":[0,13,7]}}",
-     GUN_SLOTS("[-2,1.5,-4]", "0.55", "[0,2.6,1.5]", "0.75")
+     GUN_SLOTS("[-2,0.5,-4]", "0.8", "[0,2.6,1.5]", "0.75")
      "\"gui\":{},\"ground\":{\"translation\":[0,2,0],\"scale\":[0.5,0.5,0.5]},\"fixed\":{\"rotation\":[0,180,0]},"
      "\"head\":{\"rotation\":[0,180,0],\"translation\":[0,13,7]}}"},
 };
@@ -6000,6 +6042,8 @@ static void cmd_check(Reply *r, char **a, int n) {
     atlas_load();
     const char *root = vanilla ? S.vanilla : S.project;
     Chk c = {{0}, 0, 0, 0, 0};
+    int rebuilt = 0; /* the first-person test builds each item; the view is put back after */
+    __typeof__(show) saved_show = show;
     List baked = {0}, texrefs = {0}, projtex = {0}, models = {0};
     char ad[PATH_MAX];
     snprintf(ad, sizeof ad, "%s/assets", root);
@@ -6091,6 +6135,23 @@ static void cmd_check(Reply *r, char **a, int n) {
             }
             list_free(&bk);
             json_free(j);
+            /* first person, both hands: every vanilla item runs off the bottom edge */
+            float worst = -1e9f;
+            int wl = 0;
+            for (int h = 0; h < 2; h++) {
+                show.kind = SHOW_ITEM;
+                snprintf(show.id, sizeof show.id, "%s:%s", ns, l.v[i]);
+                show.nprops = 0;
+                show.ictx = h ? CX_FPL : CX_FPR;
+                item_fp_low = 1e9f;
+                scene_rebuild();
+                if (item_fp_low < 0.5e9f && item_fp_low > worst) { worst = item_fp_low; wl = h; }
+            }
+            rebuilt = 1;
+            if (worst >= 0)
+                ck(&c, 1, rel, "first person (%s hand) floats: its lowest point is %.0f%% of the screen height above the bottom edge. "
+                   "Every vanilla item runs off the bottom (the hand holding it is off screen); lower or enlarge it "
+                   "(cube item display %s:%s firstperson translation=... scale=...)", wl ? "left" : "right", worst * 100, ns, l.v[i]);
         }
         list_free(&l);
         /* textures */
@@ -6153,6 +6214,7 @@ static void cmd_check(Reply *r, char **a, int n) {
             c.warn, c.warn == 1 ? "" : "s", c.info, c.info == 1 ? "" : "s");
     sfree(&c.out);
     list_free(&baked); list_free(&texrefs); list_free(&projtex); list_free(&models); list_free(&nss);
+    if (rebuilt) { show = saved_show; scene_rebuild(); S.dirty = 1; }
 }
 
 /* --------------------------------------------------------- item renders */
@@ -7340,6 +7402,9 @@ static void style_guide(void) {
         "   reads at 16 px: one clear shape, details of 1-2 px, no text.\n"
         "6. Long things lie diagonally (tip to the top right) for tools and weapons that the\n"
         "   handheld preset holds; guns for the pistol/rifle presets point right, horizontal.\n"
+        "7. In first person every vanilla item runs off the bottom edge of the screen (no arm\n"
+        "   is drawn; the edge hides where the hand would be). Keep the held part (grip,\n"
+        "   handle, stock) off screen; render item reports it and check warns.\n"
         "\n"
         "Check it the way a player sees it:\n"
         "  scene fill -3 -1 -3 3 -1 3 block stone          floor\n"

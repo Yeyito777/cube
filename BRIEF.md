@@ -128,7 +128,13 @@ Every item is a choice, made explicitly; `cube item presets` lists how items can
   checked pixel by pixel against the game. Several items in one call give a row each:
   put yours next to vanilla ones (`render item PATH mymod:pistol,crossbow`). Judge first person hardest, since it is on screen
   the whole time an item is held: the item sits in the lower right, does not cover the
-  crosshair, and things that aim point at it. Fine-tune with `cube item display ID CONTEXT
+  crosshair, and things that aim point at it. It must also run off the bottom edge of the
+  screen: there is no arm in first person, so every vanilla item (all 1,595 cube draws) is
+  cut by the bottom edge, which hides where a hand would be. The part a hand holds (a
+  grip, a handle, a stock) goes off screen; a free end (a blade, a magazine) may show. The
+  render line says how far below the edge the lowest pixel is, and `cube check` warns about
+  an item that floats. Showing a hand or an arm needs code (a mod's renderer), which cube
+  cannot preview. Fine-tune with `cube item display ID CONTEXT
   rotation=... translation=... scale=...` and render again. `cube item get ID` shows what
   each context draws and with which values.
 - **The left hand is mirrored by the game** (translation x, rotation y and z negated). An

@@ -25,6 +25,7 @@ second, and writing only to your project. On top of viewing and editing it can:
 - render an item everywhere players see it: first person with the hotbar, third person
   on a player, inventory slots, the ground, an item frame, the head. Checked against the
   26.3 game: first person, inventory, frame, ground and third person match it;
+  flags first-person items that float above the bottom edge (no vanilla item does);
 - lint item sprites against vanilla's 823 (outline, light direction, colours, alpha) and
   show any texture's palette as ramps to borrow;
 - resize and quantize textures, export blockstate families, and turn a scene into
