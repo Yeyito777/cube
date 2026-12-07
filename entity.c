@@ -1907,12 +1907,12 @@ static void check_zfight(Chk *c, const char *file, const EModel *m) {
             V3 hn = v3(0, 0, 0);
             for (int qa = cq[ca]; qa < cq[ca + 1] && !hit; qa++) {
                 const V3 *A = quads[qa].p;
-                V3 na = vcross(vsub(A[1], A[0]), vsub(A[2], A[0]));
+                V3 na = vcross(vsub(A[3], A[0]), vsub(A[1], A[0])); /* outward, as the renderer culls */
                 if (vlen(na) < 1e-9f) continue;
                 na = vscale(na, 1 / vlen(na));
                 for (int qb = cq[cb]; qb < cq[cb + 1] && !hit; qb++) {
                     const V3 *B = quads[qb].p;
-                    V3 nb = vcross(vsub(B[1], B[0]), vsub(B[2], B[0]));
+                    V3 nb = vcross(vsub(B[3], B[0]), vsub(B[1], B[0]));
                     if (vlen(nb) < 1e-9f) continue;
                     nb = vscale(nb, 1 / vlen(nb));
                     if (dot(na, nb) < 0.9995f || fabsf(dot(na, vsub(B[0], A[0]))) > 0.01f / 16) continue;
