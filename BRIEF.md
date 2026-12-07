@@ -141,6 +141,42 @@ Every item is a choice, made explicitly; `cube item presets` lists how items can
   item that must point forward in either hand (a gun) needs its own lefthand values; the
   presets already have them. Always look at both hands.
 
+## Entities
+
+Mobs and other entities are box models rigged the way the game builds them in Java (parts with pivots,
+cubes with box UV, keyframe animations). cube keeps them as JSON (`assets/NS/cube/entity/NAME.json`,
+`cube -h` has the format), draws them exactly like the game's model code, and `entity export` writes the
+Java model and animation classes. Every vanilla mob is there to compare with (`cube entity list`).
+
+- **Model space is the game's:** pixels, y DOWN, the ground at y 24, the front facing -z, +x on the
+  creature's left. A part's cubes are placed relative to its pivot; children relative to the parent. Put
+  pivots where the joint is (shoulder, hip, neck), or rotations swing from the wrong place.
+- **Start from vanilla references.** `cube render entity PATH yours,minecraft:zombie,minecraft:warden`
+  lines yours up with them at the same scale; `cube entity get minecraft:spider` shows how vanilla builds a
+  shape. Size matters most: `entity info` and the sheet's scale view give the size in blocks next to the
+  player. Keep a mob inside the room it lives in.
+- **One texel per model pixel, always.** Box UV does this by itself: whole-pixel cube sizes, no part
+  `scale` and no renderer `scale` to make something big (vanilla's giants, the warden and the ravager, are
+  built at 1:1). Thin parts (wings, fins, tendrils) are 0-thick planes, like the warden's ribcage.
+- **Texture by script.** `entity uvpack` lays out every cube (mirrored left/right twins share their
+  region, like vanilla legs) and keeps painted pixels when you repack; `entity faces` lists each face's
+  rectangle named for the creature (front = its face); `entity map` shows the layout big. Paint with
+  numpy+PIL from those rectangles, or block colours in fast with `entity paint`. Borrow palette structure
+  from a vanilla mob of the same material (`cube texture palette minecraft:entity/zombie/zombie`). Mob
+  textures shade more than blocks (darker undersides and seams, lighter top edges) but still read as a few
+  flat ramps, not noise.
+- **Glowing eyes** go on a separate `glow` texture (transparent except the glowing pixels), drawn full
+  bright over the model like spider and enderman eyes. It is the only way to see something in the dark.
+- **Animate with keyframes** (`animations`: rotation degrees, position pixels with +y up, scale
+  factors; linear or catmullrom). `idle` and `walk` are wired into the export's setupAnim; others are
+  left for the mob's AnimationStates. `cube show entity ID --anim walk` then `render ticks` / `render gif`
+  shows the motion; check feet don't slide through the floor and joints don't open gaps.
+- **Judge it where it lives.** `scene entity X Y Z ID --yaw D --anim A --time S` stands it in a scene,
+  lit by the light at its eyes, with its shadow; `light fog` adds the dimension's fog. Look from the
+  player's eye height at the distances it will be met, in its real light, including the dark.
+- `cube check` validates entity files (uvs off the sheet, texels shared by accident, see-through faces,
+  animations naming missing parts, texture size mismatches).
+
 ## What cube does not do, and what to use instead
 
 - **Block logic** (connections, shapes chosen in code): cube shows blockstates and
@@ -151,6 +187,10 @@ Every item is a choice, made explicitly; `cube item presets` lists how items can
   The test also knows the block's real property values, which `cube check` can only
   infer from the blockstate file.
 - **Particles, sounds, the exact random-variant choice**: not shown.
+- **Entity behaviour in code:** AI, hitboxes in the world, code-driven poses (vanilla mobs' walk cycles,
+  arm poses and head look are Java in setupAnim, so `show entity minecraft:zombie` stands in its rest
+  pose), hurt flashes, armour layers. Exported models are only the model and its keyframe animations; the
+  entity type, renderer and spawning are code to write.
   Say so in your report rather than guessing.
 - **Item behaviour in code:** arm poses (aiming a charged crossbow, two-handed holds),
   swing, equip and use animations, recoil, the enchantment glint. cube shows the resting

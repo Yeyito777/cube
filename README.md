@@ -28,12 +28,19 @@ second, and writing only to your project. On top of viewing and editing it can:
   flags first-person items that float above the bottom edge (no vanilla item does);
 - lint item sprites against vanilla's 823 (outline, light direction, colours, alpha) and
   show any texture's palette as ramps to borrow;
+- model entities (mobs): box models rigged like the game's Java models, with box UV,
+  glowing eye layers and keyframe animations, drawn exactly as the game's model code draws
+  them; every vanilla mob to compare with (dumped from the client jar with java); turnaround
+  sheets beside the player, entities standing in lit scenes, UV layouts and face lists to
+  paint by script, and export to the Java model + animation classes (26.x API);
+- distance fog like a dimension's, for judging things at the range they are met;
 - resize and quantize textures, export blockstate families, and turn a scene into
   in-game `/setblock` commands.
 
 ## Build
 
-Needs a C compiler and zlib. SDL2 is optional (without it, cube runs headless only).
+Needs a C compiler and zlib. SDL2 is optional (without it, cube runs headless only). Java 21+
+on PATH lets `cube assets fetch` dump the vanilla entity models too.
 
 ```
 make

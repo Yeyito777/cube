@@ -33,6 +33,7 @@
 #include "util.h"
 #include "brief.h"
 #include "font.h"
+#include "entitydump.h"
 
 #ifndef CUBE_NO_SDL
 #include <SDL.h>
@@ -123,6 +124,8 @@ static struct {
 
 /* light simulation (off: flat, like the default single-block view) */
 static struct { int on, sky, ao; float gamma; } L = {0, 15, 1, 0.5f};
+/* distance fog (environment fog: linear between start and end, by distance from the eye) */
+static struct { int on; uint32_t col; float start, end; } FOG = {0, 0xc0d8ff, 12, 72};
 
 static void cam_orbit(float yaw_deg, float elev_deg, float dist) {
     /* ELEV > 0 puts the camera above the target, looking down */
@@ -420,6 +423,10 @@ typedef struct {
     int model;      /* index into built_models */
     float light[4]; /* per-vertex brightness from the light simulation (1 when off) */
     uint32_t tcol;  /* item tint colour (0xff000000 | rgb) when set; else the global tint */
+    int ent;        /* entity quads: 1 + the entity's index (scene) or 1 (shown entity); 0 otherwise */
+    int ekind;      /* entity layer: 1 body, 2 glow (full bright, drawn over the body), 3 shadow */
+    int cutout;     /* alpha test instead of blending (entityCutout) */
+    float alpha;    /* alpha multiplier */
 } Quad;
 
 static Quad *quads;
@@ -524,6 +531,7 @@ static void add_quad(const V3 c[4], const float uv[4], int uvrot, Tex *tex, int 
     q->span[1] = (k & 1) ? B.span[0] : B.span[1];
     q->lint = B.lint; q->cull = B.cull; q->place = B.place; q->emit = B.emit;
     q->elem = B.elem; q->dir = B.dir; q->model = B.model;
+    q->ent = 0; q->ekind = 0; q->cutout = 0; q->alpha = 1;
     for (int i = 0; i < 4; i++) q->light[i] = 1;
     V3 n = vcross(vsub(q->p[3], q->p[0]), vsub(q->p[1], q->p[0]));
     float an = vlen(n);
@@ -899,7 +907,7 @@ static int build_block(const char *name, const Prop *p, int np, Str *chosen) {
 
 /* ------------------------------------------------------------------ scene */
 
-typedef enum { SHOW_MODEL, SHOW_BLOCK, SHOW_SCENE, SHOW_ITEM } ShowKind;
+typedef enum { SHOW_MODEL, SHOW_BLOCK, SHOW_SCENE, SHOW_ITEM, SHOW_ENTITY } ShowKind;
 static struct {
     ShowKind kind;
     char id[600];
@@ -927,6 +935,17 @@ static List built_models;
 static List *built_models_p(void) { return &built_models; }
 
 static void relight(void);
+/* entities (entity.c) */
+static void ent_build_all(double tick, int frame);
+static void ent_light(void);
+static void ent_tick(double tick);
+static int ent_animated(void);
+static void ecache_clear(void);
+static void item_lights_init(void);
+static void scene_entities_list(Str *o);
+static int scene_entities_count(void);
+static void *scene_entities_save(int *n);
+static void scene_entities_restore(void *saved, int n);
 
 static void build_place(int is_block, const char *id, const Prop *p, int np, float vx, float vy, Str *chosen) {
     if (is_block) build_block(id, p, np, chosen);
@@ -960,6 +979,7 @@ static int hget(long long k) {
 
 static void scene_rebuild(void) {
     nquad = 0;
+    ecache_clear();
     scene_watch.n = 0;
     scene_note.len = 0;
     if (scene_note.buf) scene_note.buf[0] = 0;
@@ -1011,6 +1031,11 @@ static void scene_rebuild(void) {
     } else if (show.kind == SHOW_ITEM) {
         B.place = 0;
         item_build();
+    } else if (show.kind == SHOW_ENTITY) {
+        S.target = v3(0, 0, 0);
+        S.floor_y = -0.5f;
+        S.extent = 1;
+        snprintf(scene_desc, sizeof scene_desc, "entity %s", show.id);
     } else {
         B.place = 0;
         full_opaque_hit = 0;
@@ -1046,6 +1071,8 @@ static void scene_rebuild(void) {
         }
     }
     sfree(&chosen);
+    item_lights_init();
+    ent_build_all(cur_tick(), 1);
     relight();
     S.dirty = 1;
 }
@@ -1096,7 +1123,12 @@ static void flood(unsigned char *lv) {
     free(queue);
 }
 
+static void relight_blocks(void);
 static void relight(void) {
+    relight_blocks();
+    ent_light();
+}
+static void relight_blocks(void) {
     for (int i = 0; i < nquad; i++) for (int k = 0; k < 4; k++) quads[i].light[k] = 1;
     if (!L.on || show.kind == SHOW_ITEM) return; /* item views light themselves */
     /* cells: scene placements, or the single shown block at 0,0,0 */
@@ -1177,7 +1209,7 @@ static void relight(void) {
 
 static int scene_animated(void) {
     for (int i = 0; i < nquad; i++) if (tex_animated(quads[i].tex)) return 1;
-    return 0;
+    return ent_animated();
 }
 
 /* Pick up on-disk edits (by me, by hand, or by another tool). */
@@ -1239,7 +1271,7 @@ static uint32_t lerp_px(uint32_t a, uint32_t b, float t) {
     return r;
 }
 
-typedef struct { TexFrame fr; int fw, fh; float shade; uint32_t tint; int use_tint, cutout; } QuadPaint;
+typedef struct { TexFrame fr; int fw, fh; float shade; uint32_t tint; int use_tint, cutout, decal; float amul, fogi; } QuadPaint;
 
 static void raster_tri(Target *t, PV a, PV b, PV c, const QuadPaint *qp, int pass) {
     float area = edge(a.sx, a.sy, b.sx, b.sy, c.sx, c.sy);
@@ -1263,7 +1295,7 @@ static void raster_tri(Target *t, PV a, PV b, PV c, const QuadPaint *qp, int pas
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
             float iw = w0 * a.iw + w1 * b.iw + w2 * c.iw;
             size_t k = (size_t)y * t->w + x;
-            if (iw <= t->zb[k]) continue;
+            if (qp->decal ? iw < t->zb[k] * 0.9995f : iw <= t->zb[k]) continue;
             float u = (w0 * a.uw + w1 * b.uw + w2 * c.uw) / iw;
             float v = (w0 * a.vw + w1 * b.vw + w2 * c.vw) / iw;
             int tx = (int)floorf(u * qp->fw), ty = (int)floorf(v * qp->fh);
@@ -1274,11 +1306,18 @@ static void raster_tri(Target *t, PV a, PV b, PV c, const QuadPaint *qp, int pas
             uint32_t col = lerp_px(qp->fr.a[o], qp->fr.b[o], qp->fr.wb);
             uint32_t al = col >> 24;
             if (qp->cutout && al) al = al < 26 ? 0 : 255; /* cutout layers test alpha, no blending */
+            if (qp->amul < 1) al = (uint32_t)(al * qp->amul);
             if (!al) continue;
             if (pass == 0 ? al < 255 : al == 255) continue;
             float sh = qp->shade * (w0 * a.lw + w1 * b.lw + w2 * c.lw) / iw;
             float rr = ((col >> 16) & 255) * sh, gg = ((col >> 8) & 255) * sh, bb = (col & 255) * sh;
             if (qp->use_tint) { rr *= tr; gg *= tg; bb *= tb; }
+            if (FOG.on) {
+                float dx = (px - t->w * 0.5f) * qp->fogi, dy = (py - t->h * 0.5f) * qp->fogi; /* depth -> distance along the ray */
+                float f = (sqrtf(1 + dx * dx + dy * dy) / iw - FOG.start) / (FOG.end - FOG.start);
+                f = f < 0 ? 0 : f > 1 ? 1 : f;
+                rr += (((FOG.col >> 16) & 255) - rr) * f; gg += (((FOG.col >> 8) & 255) - gg) * f; bb += ((FOG.col & 255) - bb) * f;
+            }
             if (pass == 0) {
                 t->zb[k] = iw;
                 t->px[k] = 0xff000000u | (uint32_t)rr << 16 | (uint32_t)gg << 8 | (uint32_t)bb;
@@ -1339,6 +1378,7 @@ static int qord_cmp(const void *a, const void *b) {
 }
 
 static void render(Target *t, double tick) {
+    ent_tick(tick);
     for (size_t i = 0, n = (size_t)t->w * t->h; i < n; i++) { t->px[i] = 0xff000000u | S.bg; t->zb[i] = 0; }
     View vw;
     vw.pos = S.cam.pos;
@@ -1364,7 +1404,10 @@ static void render(Target *t, double tick) {
             qp.fw = q->tex->fw; qp.fh = q->tex->fh;
             qp.shade = (S.shading && q->shaded) ? q->shade : 1.0f;
             qp.tint = q->tcol ? q->tcol & 0xffffff : S.tint; qp.use_tint = q->tint != 0;
-            qp.cutout = 0;
+            qp.cutout = q->cutout;
+            qp.decal = q->ekind == 2;
+            qp.amul = q->alpha > 0 ? q->alpha : 1;
+            qp.fogi = 1.0f / vw.f;
             CV in[4], out[8];
             for (int k = 0; k < 4; k++) {
                 in[k] = to_cam(&vw, q->p[k]);
@@ -1412,6 +1455,8 @@ static void target_free(Target *t) { free(t->px); free(t->zb); t->px = NULL; t->
 /* ---------------------------------------------------------- arg helpers */
 
 typedef struct { Str line; Str data; int has_data; } Reply;
+static int show_entity(Reply *r, char **a, int n);
+static int scene_entity_op(Reply *r, char **a, int n);
 
 #define ERR(...) do { sappend(&r->line, "err " __VA_ARGS__); return; } while (0)
 
@@ -1709,7 +1754,7 @@ static void push_quad_ccw(const V3 v[4], const float uv[4][2], Tex *t, float sha
     static const int ord[4] = {0, 3, 2, 1}; /* cube's winding is the reverse */
     for (int k = 0; k < 4; k++) { q->p[k] = v[ord[k]]; q->uv[k][0] = uv[ord[k]][0]; q->uv[k][1] = uv[ord[k]][1]; }
     q->tex = t; q->shade = shade; q->shaded = 1; q->shade_dir = -1;
-    q->cull = -1; q->place = -1; q->model = -1;
+    q->cull = -1; q->place = -1; q->model = -1; q->alpha = 1;
     for (int k = 0; k < 4; k++) q->light[k] = 1;
 }
 
@@ -2261,9 +2306,16 @@ static void cmd_show(Reply *r, char **a, int n) {
         show_report(r);
         return;
     }
-    if (n < 3) ERR("usage: show model ID [--x DEG --y DEG] | show block NAME [PROP=VALUE ...] | show scene");
+    if (n < 3) ERR("usage: show model ID [--x DEG --y DEG] | show block NAME [PROP=VALUE ...] | show item NAME | show entity ID | show scene");
     __typeof__(show) prev = show;
     RId rid;
+    if (!strcmp(a[1], "entity")) {
+        if (show_entity(r, a, n)) return;
+        scene_rebuild();
+        cam_frame(30, 12);
+        show_report(r);
+        return;
+    }
     if (!strcmp(a[1], "model")) {
         if (n != 3) ERR("usage: show model ID [--x DEG --y DEG]");
         if (rid_parse(a[2], &rid, "block")) ERR("bad id: %s", a[2]);
@@ -4031,6 +4083,7 @@ static void scene_list(Str *o) {
         if (pl->light) sappend(o, " --light %d", pl->light);
         sappend(o, "\n");
     }
+    scene_entities_list(o);
 }
 
 /* one scene sub-command; returns 0 on success (error already in r->line otherwise) */
@@ -4084,6 +4137,9 @@ static int scene_op(Reply *r, char **a, int n) {
         nplaces = w;
     } else if (n == 1 && !strcmp(a[0], "clear")) {
         nplaces = 0;
+        scene_entity_op(r, (char *[]){"entity", "clear"}, 2);
+    } else if (n >= 1 && !strcmp(a[0], "entity")) {
+        return scene_entity_op(r, a, n);
     } else {
         sappend(&r->line, "err usage: scene add|fill|remove|clear|list|load|save (cube -h)");
         return -1;
@@ -4092,7 +4148,7 @@ static int scene_op(Reply *r, char **a, int n) {
 }
 
 static void scene_report(Reply *r) {
-    sappend(&r->line, "ok %d placement%s, %d quads", nplaces, nplaces == 1 ? "" : "s", nquad);
+    sappend(&r->line, "ok %d placement%s, %d entit%s, %d quads", nplaces, nplaces == 1 ? "" : "s", scene_entities_count(), scene_entities_count() == 1 ? "y" : "ies", nquad);
     if (nplaces) sappend(&r->line, ", centre %.3g %.3g %.3g", S.target.x, S.target.y, S.target.z);
     if (scene_note.len) sappend(&r->line, "; note: %s", scene_note.buf);
 }
@@ -4101,7 +4157,7 @@ static void cmd_scene(Reply *r, char **a, int n, const char *payload, size_t ple
     if (n == 1 || (n == 2 && !strcmp(a[1], "list"))) {
         r->has_data = 1;
         scene_list(&r->data);
-        sappend(&r->line, "ok %d placement%s", nplaces, nplaces == 1 ? "" : "s");
+        sappend(&r->line, "ok %d placement%s, %d entit%s", nplaces, nplaces == 1 ? "" : "s", scene_entities_count(), scene_entities_count() == 1 ? "y" : "ies");
         return;
     }
     if (n >= 2 && !strcmp(a[1], "commands")) {
@@ -4140,7 +4196,8 @@ static void cmd_scene(Reply *r, char **a, int n, const char *payload, size_t ple
         return;
     }
     Place *saved = NULL;
-    int nsaved = nplaces;
+    int nsaved = nplaces, nesaved = 0;
+    void *esaved = scene_entities_save(&nesaved);
     if (nplaces) { saved = malloc(sizeof(Place) * nplaces); memcpy(saved, places, sizeof(Place) * nplaces); }
     int fail = 0;
     if (n >= 2 && !strcmp(a[1], "load")) {
@@ -4155,6 +4212,7 @@ static void cmd_scene(Reply *r, char **a, int n, const char *payload, size_t ple
             buf = malloc(plen + 1); memcpy(buf, payload, plen); buf[plen] = 0; len = plen;
         } else { free(saved); ERR("usage: scene load PATH | scene load <<N (payload)"); }
         nplaces = 0;
+        scene_entity_op(r, (char *[]){"entity", "clear"}, 2);
         int lineno = 0;
         for (char *ln = buf, *nx; ln && *ln && !fail; ln = nx) {
             nx = strchr(ln, '\n');
@@ -4182,9 +4240,11 @@ static void cmd_scene(Reply *r, char **a, int n, const char *payload, size_t ple
         nplaces = nsaved;
         if (nsaved) memcpy(places, saved, sizeof(Place) * nsaved);
         free(saved);
+        scene_entities_restore(esaved, nesaved);
         return;
     }
     free(saved);
+    free(esaved);
     show.kind = SHOW_SCENE;
     scene_rebuild();
     scene_report(r);
@@ -4197,9 +4257,17 @@ static void cmd_light(Reply *r, char **a, int n) {
     else if (n == 3 && !strcmp(a[1], "sky") && !parse_i(a[2], &i) && i >= 0 && i <= 15) { L.sky = i; L.on = 1; }
     else if (n == 3 && !strcmp(a[1], "gamma") && !parse_f(a[2], &f) && f >= 0 && f <= 1) { L.gamma = f; L.on = 1; }
     else if (n == 3 && !strcmp(a[1], "ao") && on_off(a[2]) >= 0) L.ao = on_off(a[2]);
-    else if (n != 1) ERR("usage: light [on|off | sky 0..15 | gamma 0..1 | ao on|off]");
+    else if (n >= 2 && !strcmp(a[1], "fog")) {
+        uint32_t col;
+        float st, en;
+        if (n == 3 && on_off(a[2]) >= 0) FOG.on = on_off(a[2]);
+        else if (n == 5 && !parse_color(a[2], &col) && !parse_f(a[3], &st) && !parse_f(a[4], &en) && en > st) { FOG.col = col & 0xffffff; FOG.start = st; FOG.end = en; FOG.on = 1; }
+        else ERR("usage: light fog on|off | light fog COLOR START END (blocks)");
+    }
+    else if (n != 1) ERR("usage: light [on|off | sky 0..15 | gamma 0..1 | ao on|off | fog on|off | fog COLOR START END]");
     if (n > 1) { relight(); S.dirty = 1; }
     sappend(&r->line, "ok light %s sky %d gamma %g ao %s", L.on ? "on" : "off", L.sky, L.gamma, L.ao ? "on" : "off");
+    if (FOG.on) sappend(&r->line, " fog #%06x %g..%g", FOG.col, FOG.start, FOG.end);
     if (scene_note.len && strstr(scene_note.buf, "light")) sappend(&r->line, "; note: %s", scene_note.buf);
 }
 
@@ -6036,6 +6104,8 @@ static void check_texture(Chk *c, const char *file, const char *png) {
     json_free(m);
 }
 
+#include "entity.c"
+
 static void cmd_check(Reply *r, char **a, int n) {
     int vanilla = take_flag(a, &n, "--vanilla");
     chk_vanilla = vanilla;
@@ -6168,6 +6238,7 @@ static void cmd_check(Reply *r, char **a, int n) {
         }
         list_free(&l);
     }
+    if (!vanilla) check_entities(&c);
     /* unused files (project only): textures no model names, models nothing bakes or inherits */
     if (!vanilla) {
         for (int i = 0; i < models.n; i++) {
@@ -6539,6 +6610,8 @@ static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
     else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "ticks")) render_ticks(r, a, n);
     else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "gif")) render_gif(r, a, n);
     else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "item")) render_item(r, a, n);
+    else if (!strcmp(c, "render") && n >= 2 && !strcmp(a[1], "entity")) render_entity(r, a, n);
+    else if (!strcmp(c, "entity")) cmd_entity(r, a, n, payload, plen);
     else if (!strcmp(c, "render")) cmd_render(r, a, n);
     else if (!strcmp(c, "check")) cmd_check(r, a, n);
     else if (!strcmp(c, "anim")) {
@@ -6965,7 +7038,7 @@ static int abs_arg(char *out, size_t n, const char *arg) {
 }
 
 static int opt_has_value(const char *o) {
-    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--context", "--contexts", "--size", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", "--display", "--flat", "--model", "--item", "--item-model", "--x0", "--sheet", NULL};
+    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--context", "--contexts", "--size", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", "--display", "--flat", "--model", "--item", "--item-model", "--x0", "--sheet", "--map", "--anim", "--time", "--yaw", "--texture", "--views", "--package", "--dir", "--class", "--part", "--noise", "--seed", "--edge", NULL};
     for (int k = 0; v[k]; k++) if (!strcmp(o, v[k])) return 1;
     return 0;
 }
@@ -6981,7 +7054,8 @@ static int is_path_arg(int argc, char **argv, int i) {
         pos++;
     }
     i = pos;
-    if (!strcmp(c, "render")) return (!strcmp(s, "states") || !strcmp(s, "ticks") || !strcmp(s, "gif") || !strcmp(s, "item")) ? i == 2 : i == 1;
+    if (!strcmp(c, "render")) return (!strcmp(s, "states") || !strcmp(s, "ticks") || !strcmp(s, "gif") || !strcmp(s, "item") || !strcmp(s, "entity")) ? i == 2 : i == 1;
+    if (!strcmp(c, "entity") && !strcmp(s, "map")) return i == 3;
     if (!strcmp(c, "texture") && !strcmp(s, "timeline")) return i == 3;
     if (!strcmp(c, "project") || !strcmp(c, "assets")) return i == 1;
     if (!strcmp(c, "export")) return i == 2 && strncmp(argv[i - 1], "--", 2);
@@ -6994,6 +7068,7 @@ static int is_path_arg(int argc, char **argv, int i) {
 static int needs_stdin(int argc, char **argv) {
     if (argc < 3) return 0;
     if (!strcmp(argv[0], "model") && !strcmp(argv[1], "set")) return 1;
+    if (!strcmp(argv[0], "entity") && !strcmp(argv[1], "set")) return 1;
     if (!strcmp(argv[0], "texture") && !strcmp(argv[1], "set")) return 1;
     if (!strcmp(argv[0], "texture") && !strcmp(argv[1], "anim") && argc == 4 && !strcmp(argv[3], "-")) return 1;
     if (!strcmp(argv[0], "scene") && !strcmp(argv[1], "load") && !strcmp(argv[2], "-")) return 1;
@@ -7092,6 +7167,47 @@ static int fetch_json(const char *url, const char *tmp, J **out) {
     return 0;
 }
 
+/* vanilla entity models live in code: run EntityDump (compiled in) on the client jar with java */
+static int entity_dump(const char *ver, const char *jar, const char *out, const char *tmp) {
+    const char *home = getenv("HOME");
+    char *jv[] = {"java", "-version", NULL};
+    int devnull = open("/dev/null", O_WRONLY), se = dup(2);
+    dup2(devnull, 2);
+    int nojava = run(jv) != 0;
+    dup2(se, 2); close(se); close(devnull);
+    if (nojava) { fprintf(stderr, "cube: no java on PATH: vanilla entity models skipped (entities need Java 21+)\n"); return 1; }
+    char vj[PATH_MAX], dir[PATH_MAX], src[PATH_MAX], ents[PATH_MAX], texs_[PATH_MAX];
+    snprintf(vj, sizeof vj, "%s/.gradle/caches/fabric-loom/%s/mojang_minecraft_info.json", home, ver);
+    if (access(vj, R_OK)) {
+        J *man, *v;
+        char mp[PATH_MAX];
+        snprintf(mp, sizeof mp, "%s.manifest.json", tmp);
+        snprintf(vj, sizeof vj, "%s.version.json", tmp);
+        if (fetch_json("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", mp, &man)) return 1;
+        const char *vurl = NULL;
+        J *vs = jget(man, "versions");
+        for (int i = 0; vs && i < vs->n; i++)
+            if (jstr(jget(vs->items[i], "id")) && !strcmp(jstr(jget(vs->items[i], "id")), ver)) vurl = jstr(jget(vs->items[i], "url"));
+        int rc = !vurl || fetch_json(vurl, vj, &v);
+        unlink(mp);
+        json_free(man);
+        if (rc) { fprintf(stderr, "cube: no version file for %s: vanilla entity models skipped\n", ver); return 1; }
+        json_free(v);
+    }
+    snprintf(dir, sizeof dir, "%s.dump", tmp);
+    snprintf(src, sizeof src, "%s/EntityDump.java", dir);
+    snprintf(ents, sizeof ents, "%s/assets/minecraft/cube/entity", out);
+    snprintf(texs_, sizeof texs_, "%s/assets/minecraft/textures", out);
+    if (mkdirs_for(src) || write_file(src, ENTITYDUMP_JAVA, strlen(ENTITYDUMP_JAVA))) { fprintf(stderr, "cube: cannot write %s\n", src); return 1; }
+    fprintf(stderr, "cube: dumping vanilla entity models with java\n");
+    char *cv[] = {"java", src, (char *)jar, vj, ents, texs_, NULL};
+    int rc = run(cv);
+    unlink(src); rmdir(dir);
+    if (strstr(vj, ".version.json")) unlink(vj);
+    if (rc) fprintf(stderr, "cube: entity dump failed (%d)\n", rc);
+    return rc;
+}
+
 static int assets_fetch(int argc, char **argv) {
     const char *home = getenv("HOME");
     char ver[128] = "", dest[PATH_MAX], jar[PATH_MAX] = "", tmp[PATH_MAX];
@@ -7166,8 +7282,9 @@ static int assets_fetch(int argc, char **argv) {
     char *uv[] = {"unzip", "-q", "-o", jar, "assets/minecraft/models/*", "assets/minecraft/textures/*",
                   "assets/minecraft/blockstates/*", "assets/minecraft/items/*", "assets/minecraft/atlases/*", "-d", out, NULL};
     int rc = run(uv);
+    if (rc) { unlink(dl); fprintf(stderr, "cube: unzip failed (%d)\n", rc); return 1; }
+    entity_dump(ver, jar, out, tmp);
     unlink(dl);
-    if (rc) { fprintf(stderr, "cube: unzip failed (%d)\n", rc); return 1; }
     snprintf(cur, sizeof cur, "%s/current", dest);
     unlink(cur);
     if (symlink(ver, cur)) { perror("cube: symlink"); return 1; }
@@ -7207,6 +7324,8 @@ static void usage(FILE *f) {
         "  show item NAME [--context C] [--left]   via items/NAME.json; C (gui, firstperson|fp,\n"
         "                                    thirdperson|tp, ground, fixed|frame, head, on_shelf)\n"
         "                                    shows it where players see it; without C, the bare model\n"
+        "  show entity ID [--anim A,B] [--yaw DEG] [--time S] [--texture TEX] [--player]\n"
+        "                                    an entity standing on the grid (--player: Steve beside it)\n"
         "  render PATH [W H] [--tick T]      write the view as PNG (T = game ticks, 20/s)\n"
         "  anim [play|pause|tick T|speed X]  animation clock\n"
         "  render states PATH NAME [PROP=VAL ...] [--vary P1,P2 | --vary P=a|b,...] [--cell PX]\n"
@@ -7225,6 +7344,8 @@ static void usage(FILE *f) {
         "  light on|off | light sky 0..15 | light gamma 0..1 | light ao on|off\n"
         "      approximate in-game lighting: sky light from above, block light from --light\n"
         "      placements, smooth lighting + ambient occlusion, light_emission (off = flat)\n"
+        "  light fog COLOR START END | light fog on|off   distance fog like a dimension's\n"
+        "      fog_color / fog_start_distance / fog_end_distance (blocks from the eye)\n"
         "\n"
         "Scenes (several blocks; your block next to vanilla ones, rooms, tiling checks):\n"
         "  scene add X Y Z block NAME [PROP=VAL ...] [--light N]   block coordinates; replaces\n"
@@ -7232,11 +7353,43 @@ static void usage(FILE *f) {
         "  scene fill X1 Y1 Z1 X2 Y2 Z2 block NAME ... | model ID ...\n"
         "  scene remove X Y Z [X2 Y2 Z2] | scene clear | scene list | show scene\n"
         "  scene save PATH | scene load PATH | scene load - < lines (\"add ...\", \"fill ...\")\n"
+        "  scene entity X Y Z ID [--yaw DEG] [--anim A,B] [--time S] [--texture TEX]   an entity standing\n"
+        "      in block cell X Y Z (decimals move it); yaw 0 faces south; lit by the light at its eyes\n"
+        "  scene entity remove N | scene entity clear\n"
         "  scene commands [--drop PROP,...]  in-game /setblock lines (relative ~X ~Y ~Z); --drop leaves out\n"
         "                                    properties the game computes itself (connections)\n"
         "      Faces with a cullface touching an opaque full block are dropped, like the game.\n"
         "      Weighted random variants are mixed by position (a single show block shows the first).\n"
         "      --light N: block light the placement emits (Java luminance; not in model files)\n"
+        "\n"
+        "Entities (assets/NS/cube/entity/NAME.json: box models rigged like the game's Java models;\n"
+        "  vanilla mobs come from `cube assets fetch` (needs java), e.g. minecraft:zombie, warden):\n"
+        "  entity list [FILTER] | entity get ID | entity info ID   parts tree, size in blocks, animations\n"
+        "  entity new ID [--texture TEX]     a placeholder to edit | entity set ID < entity.json | entity delete ID\n"
+        "      { \"texture\": \"ns:entity/x\", \"texture_size\": [64, 64], \"glow\": \"ns:entity/x_eyes\" (full-bright\n"
+        "        layer, like spider eyes), \"hitbox\": [w, h], \"shadow\": r, \"scale\": s, \"translucent\": false,\n"
+        "        \"parts\": {NAME: {\"pivot\": [x,y,z], \"rotation\": [deg], \"scale\": [1,1,1],\n"
+        "          \"cubes\": [{\"uv\": [u,v], \"from\": [x,y,z], \"size\": [w,h,d], \"inflate\": g, \"mirror\": true}],\n"
+        "          \"children\": {...}}},\n"
+        "        \"animations\": {NAME: {\"length\": s, \"loop\": true, \"bones\": {PART: {\"rotation\"|\"position\"|\"scale\":\n"
+        "          [[t, [x,y,z]], [t, [x,y,z], \"catmullrom\"], ...]}}}} }\n"
+        "      The game's model space: pixels, y DOWN, ground at y 24, front -z, +x = the creature's left.\n"
+        "      A part's cubes are relative to its pivot; children to the parent's. Keyframes are what\n"
+        "      the Java writes: rotation degrees, position pixels with +y UP (posVec), scale factors.\n"
+        "      Animations named walk and idle are wired into the export; a bone named \"root\" moves the whole model\n"
+        "  entity uvpack ID [--size WxH] [--map PATH] [--no-share]   box-UV layout for every cube\n"
+        "      (keeps painted pixels; mirrored left/right twins share), sets texture_size, makes the PNG\n"
+        "  entity faces ID [--part NAME]     each face's rectangle on the sheet, named for the creature\n"
+        "      (top bottom front back left right), to paint by script\n"
+        "  entity map ID PATH                the sheet enlarged with every face outlined and named\n"
+        "  entity paint ID PART[/CUBE][:FACES] COLOR [COLOR2] [--noise F] [--edge COLOR] [--seed N]\n"
+        "      fill faces (PART * = all; FACES top+front, sides, ...); COLOR2 speckles a share F\n"
+        "  render entity PATH ID[,ID...] [--anim A,B] [--time S] [--views scale,front,three,side,back,\n"
+        "         top,below] [--cell PX] [--lit]   a turnaround sheet, a row per entity; scale = beside\n"
+        "      the player with the 1-block grid; the reply gives the size in blocks\n"
+        "  entity export ID --package PKG --dir JAVA_SRC [--class NAME]   the Java model (LayerDefinition,\n"
+        "      parts, setupAnim with head look + walk/idle) and an AnimationDefinition class (26.x API)\n"
+        "  render ticks / render gif animate shown entities; anim tick T poses them\n"
         "\n"
         "Items (items/NAME.json + models/item/; `cube style` has the sprite rules):\n"
         "  item presets                      how items are held: generated, handheld, rod, mace, bow,\n"
