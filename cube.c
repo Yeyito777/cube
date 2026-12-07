@@ -7190,17 +7190,24 @@ static int entity_dump(const char *ver, const char *jar, const char *out, const 
         }
         list_free(&found);
     }
+    /* the newest that runs (the game's classes need the Java it was built for) */
     char java[PATH_MAX] = "";
-    for (int i = 0; i < cand.n && !java[0]; i++) {
-        char *jv[] = {cand.v[i], "-version", NULL};
-        int devnull = open("/dev/null", O_WRONLY), se = dup(2), so = dup(1);
-        dup2(devnull, 2); dup2(devnull, 1);
-        int ok = run(jv) == 0;
-        dup2(se, 2); dup2(so, 1); close(se); close(so); close(devnull);
-        if (ok) snprintf(java, sizeof java, "%s", cand.v[i]);
+    int best = 0;
+    for (int i = 0; i < cand.n; i++) {
+        char cmd[PATH_MAX + 64], line[512];
+        snprintf(cmd, sizeof cmd, "'%s' -version 2>&1", cand.v[i]);
+        FILE *pf = popen(cmd, "r");
+        int major = 0;
+        while (pf && fgets(line, sizeof line, pf)) {
+            char *v = strstr(line, "version \"");
+            if (v && !major) { major = atoi(v + 9); if (major == 1) major = atoi(v + 11); }
+        }
+        if (pf && pclose(pf) != 0) major = 0;
+        if (major > best) { best = major; snprintf(java, sizeof java, "%s", cand.v[i]); }
     }
     list_free(&cand);
     if (!java[0]) { fprintf(stderr, "cube: no working java (PATH, $JAVA_HOME, $CUBE_JAVA, Prism runtimes): vanilla entity models skipped\n"); return 1; }
+    fprintf(stderr, "cube: java %d: %s\n", best, java);
     char vj[PATH_MAX], dir[PATH_MAX], src[PATH_MAX], ents[PATH_MAX], texs_[PATH_MAX];
     snprintf(vj, sizeof vj, "%s/.gradle/caches/fabric-loom/%s/mojang_minecraft_info.json", home, ver);
     if (access(vj, R_OK)) {
