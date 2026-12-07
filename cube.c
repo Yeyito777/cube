@@ -1609,6 +1609,7 @@ static void cmd_camera(Reply *r, char **a, int n) {
         else {
             if (vlen(vsub(p, S.cam.pos)) < 1e-6f) ERR("lookat target equals camera position");
             cam_lookat(&S.cam, p);
+            S.target = p; /* camera orbit/frame turn around it from now on */
         }
     } else if (!strcmp(sub, "rot")) {
         if (n != 4 && n != 5) ERR("usage: camera rot YAW PITCH [ROLL]");
@@ -4471,7 +4472,9 @@ static int is_item_sprite(Tex *t) {
     for (int i = 0; i < t->fw * t->fh; i++) if (!(t->px[(size_t)(i / t->fw) * t->w + i % t->fw] >> 24)) return 1; /* sprites have a transparent background */
     return 0;
 }
+static int entity_style_line(Str *o, Tex *t, int verbose);
 static int style_line(Str *o, Tex *t, int verbose) {
+    if (strstr(t->id, ":entity/")) return entity_style_line(o, t, verbose);
     if (is_item_sprite(t)) return item_style_line(o, t, verbose);
     vanilla_baseline();
     Style s = tex_style(t);
@@ -4827,7 +4830,7 @@ static void cmd_lint(Reply *r, char **a, int n) {
             snprintf(kd, sizeof kd, "%s/%s/textures", ad, e->d_name);
             walk(kd, "", ".png", &l);
             for (int i = 0; i < l.n; i++) {
-                if (strncmp(l.v[i], "block/", 6) && strncmp(l.v[i], "item/", 5)) continue;
+                if (strncmp(l.v[i], "block/", 6) && strncmp(l.v[i], "item/", 5) && strncmp(l.v[i], "entity/", 7)) continue;
                 char id[PATH_MAX];
                 snprintf(id, sizeof id, "%s:%s", e->d_name, l.v[i]);
                 list_add(&textures, id);
@@ -4875,7 +4878,7 @@ static void cmd_lint(Reply *r, char **a, int n) {
     vanilla_baseline();
     item_baseline();
     if (textures.n) {
-        sappend(&r->data, "texture style vs %d vanilla 16px block textures; item/ sprites vs %d vanilla item sprites\n  (flag = outside vanilla p5..p95)\n", VB.n, IB.n);
+        sappend(&r->data, "texture style vs %d vanilla 16px block textures; item/ sprites vs %d vanilla item sprites; entity/ sheets vs vanilla mob sheets\n  (flag = outside vanilla p5..p95)\n", VB.n, IB.n);
         sappend(&r->data, "%s", styl.buf);
     }
     if (what) sappend(&r->line, "ok %s: %d/%d faces off 16 px/block; %d/%d textures off-style", what, off, faces, nstyle_off, ntex);
@@ -7421,7 +7424,12 @@ static void usage(FILE *f) {
         "      The game's model space: pixels, y DOWN, ground at y 24, front -z, +x = the creature's left.\n"
         "      A part's cubes are relative to its pivot; children to the parent's. Keyframes are what\n"
         "      the Java writes: rotation degrees, position pixels with +y UP (posVec), scale factors.\n"
-        "      Animations named walk and idle are wired into the export; a bone named \"root\" moves the whole model\n"
+        "      A bone named \"root\" moves the whole model\n"
+        "  entity size ID [--anim A[,B]] [--from S] [--to S] [--step S]   extent at each time of an animation:\n"
+        "      wide/tall/long, footprint, reach (fits a circle 2x reach across at any yaw), lowest point\n"
+        "  entity seam ID FROM TO            does TO start on the pose FROM ends on (rest = no animation);\n"
+        "      a looping FROM also reports the worst jump when left mid-cycle\n"
+        "  entity mirror ID SRC DST [--force]   DST = SRC with left and right swapped (bones, x, yaw, roll)\n"
         "  entity uvpack ID [--size WxH] [--map PATH] [--no-share]   box-UV layout for every cube\n"
         "      (keeps painted pixels; mirrored left/right twins share), sets texture_size, makes the PNG\n"
         "  entity faces ID [--part NAME]     each face's rectangle on the sheet, named for the creature\n"
@@ -7431,10 +7439,14 @@ static void usage(FILE *f) {
         "      fill faces (PART * = all; FACES top+front, sides, ...); COLOR2 speckles a share F\n"
         "  render entity PATH ID[@ANIM[+ANIM]][,ID...] [--anim A,B] [--time S] [--views scale,front,three,side,back,\n"
         "         top,below] [--cell PX] [--lit]   a turnaround sheet, a row per entity; scale = beside\n"
-        "      the player with the 1-block grid; the reply gives the size in blocks\n"
+        "      the player with the 1-block grid; the reply gives the size in blocks (posed, when animated);\n"
+        "      --lit keeps the scene's background and fog and lights the mob as under a light (level 15)\n"
         "  entity export ID --package PKG --dir JAVA_SRC [--class NAME]   the Java model (LayerDefinition,\n"
-        "      parts, setupAnim with head look + walk/idle) and an AnimationDefinition class (26.x API)\n"
-        "  render ticks / render gif animate shown entities; anim tick T poses them\n"
+        "      parts, setupAnim with head look), an AnimationDefinition class (26.x API) and a render state\n"
+        "      with an AnimationState per animation: setupAnim plays each while its state runs; walk follows\n"
+        "      the walk cycle\n"
+        "  render ticks / render gif animate shown entities, framed on every pose the animation reaches;\n"
+        "      anim tick T poses them. camera lookat X Y Z also re-centres later camera orbit/frame\n"
         "\n"
         "Items (items/NAME.json + models/item/; `cube style` has the sprite rules):\n"
         "  item presets                      how items are held: generated, handheld, rod, mace, bow,\n"

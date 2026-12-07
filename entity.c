@@ -320,8 +320,9 @@ static void ecache_clear(void) {
 }
 
 /* per-part matrices for a pose: root (world placement) x part chain */
-static void ent_pose(const EModel *m, const char *anims, float secs, M4 root, M4 *out) {
-    float (*off)[9] = calloc((size_t)(m->np ? m->np : 1), sizeof *off); /* pos xyz, rot xyz (rad), scale deltas */
+/* per part offsets the named animations add at SECS: pos xyz (px), rot xyz (rad), scale deltas */
+static void ent_offsets(const EModel *m, const char *anims, float secs, float (*off)[9]) {
+    memset(off, 0, sizeof *off * (size_t)(m->np ? m->np : 1));
     if (anims && *anims) {
         char b[256];
         snprintf(b, sizeof b, "%s", anims);
@@ -342,6 +343,11 @@ static void ent_pose(const EModel *m, const char *anims, float secs, M4 root, M4
             }
         }
     }
+}
+
+static void ent_pose(const EModel *m, const char *anims, float secs, M4 root, M4 *out) {
+    float (*off)[9] = calloc((size_t)(m->np ? m->np : 1), sizeof *off);
+    ent_offsets(m, anims, secs, off);
     for (int i = 0; i < m->np; i++) {
         const EPart *p = &m->p[i];
         M4 b = p->parent >= 0 ? out[p->parent] : root;
@@ -445,6 +451,8 @@ static int ent_has_anims(const EPlace *pl) {
     return !m->err[0] && m->na > 0;
 }
 
+static void ent_bbox_at(const EModel *m, const char *anims, float secs, V3 *lo, V3 *hi);
+static float ent_anims_len(const EModel *m, const char *anims, char *err, size_t el);
 /* entity quads for the current view at a tick; frame: set the view target (SHOW_ENTITY) */
 static void ent_build_all(double tick, int frame) {
     ent_from = nquad;
@@ -485,6 +493,18 @@ static void ent_build_all(double tick, int frame) {
                     hi = v3(fmaxf(hi.x, q.x), fmaxf(hi.y, q.y), fmaxf(hi.z, q.z));
                 }
             }
+            if (ent_anim_any) { /* frame every pose the animation reaches, not just this tick's */
+                char err[256];
+                float len = ent_anims_len(m, eshow.anims, err, sizeof err);
+                for (int k = 0; len > 0 && k <= 32; k++) {
+                    V3 l2, h2;
+                    ent_bbox_at(m, eshow.anims, eshow.toff + len * k / 32.0f, &l2, &h2);
+                    if (l2.x > 1e8f) continue;
+                    l2 = vadd(l2, v3(eshow.x, eshow.y, eshow.z)); h2 = vadd(h2, v3(eshow.x, eshow.y, eshow.z));
+                    lo = v3(fminf(lo.x, l2.x), fminf(lo.y, l2.y), fminf(lo.z, l2.z));
+                    hi = v3(fmaxf(hi.x, h2.x), fmaxf(hi.y, h2.y), fmaxf(hi.z, h2.z));
+                }
+            }
             S.target = vscale(vadd(lo, hi), 0.5f);
             S.extent = fmaxf(0.3f, fmaxf(hi.x - lo.x, fmaxf(hi.y - lo.y, hi.z - lo.z)));
         }
@@ -506,7 +526,7 @@ static void ent_light(void) {
             float eye = m->eye;
             int cx = (int)floorf(pl->x + 0.5f), cz = (int)floorf(pl->z + 0.5f);
             int cy = q->ekind == EK_SHADOW ? (int)floorf(pl->y + 0.5f) : (int)floorf(pl->y + eye + 0.5f);
-            b = light_curve((float)cell_light(cx, cy, cz));
+            b = light_curve(show.kind == SHOW_SCENE ? (float)cell_light(cx, cy, cz) : 15.0f); /* no blocks around: a lit room */
         }
         if (q->ekind == EK_GLOW) b = 1;
         if (q->ekind == EK_SHADOW) { q->alpha = q->shade * b; b = 1; }
@@ -850,12 +870,20 @@ static void ent_paint(Reply *r, char **a, int n) {
 
 /* ------------------------------------------------------------ info / faces */
 
-static void ent_bbox_rest(const EModel *m, V3 *lo, V3 *hi) {
+/* the model's extent (blocks, feet at the origin, yaw 0) posed by ANIMS at SECS */
+static float ent_reach_last; /* set by ent_bbox_at: farthest vertex from the feet axis (blocks) */
+static void ent_bbox_at(const EModel *m, const char *anims, float secs, V3 *lo, V3 *hi) {
     int from = nquad;
+    ent_reach_last = 0;
     EPlace pl;
     memset(&pl, 0, sizeof pl);
     snprintf(pl.id, sizeof pl.id, "%s", m->id);
+    if (anims) snprintf(pl.anims, sizeof pl.anims, "%s", anims);
+    pl.toff = secs;
+    __typeof__(show.kind) pk = show.kind;
+    show.kind = SHOW_ENTITY; /* no scene lookups for the shadow */
     ent_emit(m, &pl, 0, 0);
+    show.kind = pk;
     *lo = v3(1e9f, 1e9f, 1e9f); *hi = v3(-1e9f, -1e9f, -1e9f);
     for (int i = from; i < nquad; i++) {
         if (quads[i].ekind != EK_BODY) continue;
@@ -863,9 +891,186 @@ static void ent_bbox_rest(const EModel *m, V3 *lo, V3 *hi) {
             V3 q = quads[i].p[k];
             *lo = v3(fminf(lo->x, q.x), fminf(lo->y, q.y), fminf(lo->z, q.z));
             *hi = v3(fmaxf(hi->x, q.x), fmaxf(hi->y, q.y), fmaxf(hi->z, q.z));
+            ent_reach_last = fmaxf(ent_reach_last, sqrtf(q.x * q.x + q.z * q.z));
         }
     }
     nquad = from;
+}
+static void ent_bbox_rest(const EModel *m, V3 *lo, V3 *hi) { ent_bbox_at(m, NULL, 0, lo, hi); }
+
+/* the longest of the named animations (seconds); -1 and a message if one is unknown */
+static float ent_anims_len(const EModel *m, const char *anims, char *err, size_t el) {
+    float len = 0;
+    char b[256];
+    snprintf(b, sizeof b, "%s", anims ? anims : "");
+    for (char *t = strtok(b, ","); t; t = strtok(NULL, ",")) {
+        int f = -1;
+        for (int i = 0; i < m->na; i++) if (!strcmp(m->a[i].name, t)) f = i;
+        if (f < 0) {
+            int o = snprintf(err, el, "%s has no animation %s (has:", m->id, t);
+            for (int i = 0; i < m->na && o < (int)el; i++) o += snprintf(err + o, el - (size_t)o, " %s", m->a[i].name);
+            if (o < (int)el) snprintf(err + o, el - (size_t)o, ")");
+            return -1;
+        }
+        if (m->a[f].len > len) len = m->a[f].len;
+    }
+    return len;
+}
+
+/* entity size ID [--anim A[,B]] [--from S] [--to S] [--step S]: extent at each time */
+static void ent_size_cmd(Reply *r, char **a, int n) {
+    char *an = take_opt(a, &n, "--anim"), *fs = take_opt(a, &n, "--from"), *ts = take_opt(a, &n, "--to"), *ss = take_opt(a, &n, "--step");
+    if (n != 3) ERR("usage: entity size ID [--anim A[,B]] [--from S] [--to S] [--step S]   (seconds; default the whole animation, one game tick apart)");
+    EModel m;
+    if (ent_load(a[2], &m, NULL)) { sappend(&r->line, "err %s", m.err); emodel_free(&m); return; }
+    char err[512];
+    float len = an ? ent_anims_len(&m, an, err, sizeof err) : 0, from = 0, to, step = 0.05f;
+    if (len < 0) { emodel_free(&m); ERR("%s", err); }
+    to = len;
+    if ((fs && parse_f(fs, &from)) || (ts && parse_f(ts, &to)) || (ss && (parse_f(ss, &step) || step <= 0))) { emodel_free(&m); ERR("--from/--to/--step SECONDS"); }
+    int nf = (int)floorf((to - from) / step + 1e-4f) + 1;
+    if (nf < 1) nf = 1;
+    if (nf > 2000) { emodel_free(&m); ERR("%d samples; max 2000 (raise --step)", nf); }
+    item_lights_init();
+    r->has_data = 1;
+    sappend(&r->data, "# t(s)  wide(x) tall long(z)  footprint  reach  low   blocks at yaw 0 (feet at 0,0,0, facing +z). footprint = max(wide, long);\n"
+                      "# tall = top above the feet; low = lowest point (below 0 = into the floor); reach = farthest vertex from the feet axis,\n"
+                      "# so at any yaw the model fits in a circle 2*reach across\n");
+    float mw = 0, mh = 0, ml = 0, mf = 0, mr = 0, tw = 0, th = 0, tl = 0, tf = 0, tr = 0, mlo = 1e9f, tlo = 0;
+    for (int i = 0; i < nf; i++) {
+        float t = from + step * i;
+        V3 lo, hi;
+        ent_bbox_at(&m, an, t, &lo, &hi);
+        if (lo.x > 1e8f) continue;
+        float w = hi.x - lo.x, h = hi.y, l = hi.z - lo.z, f = fmaxf(w, l);
+        float rr = ent_reach_last;
+        sappend(&r->data, "%6.2f  %6.2f %5.2f %6.2f  %8.2f  %5.2f %5.2f   x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f\n", t, w, h, l, f, rr, lo.y, lo.x, hi.x, lo.y, hi.y, lo.z, hi.z);
+        if (w > mw) { mw = w; tw = t; }
+        if (h > mh) { mh = h; th = t; }
+        if (l > ml) { ml = l; tl = t; }
+        if (f > mf) { mf = f; tf = t; }
+        if (rr > mr) { mr = rr; tr = t; }
+        if (lo.y < mlo) { mlo = lo.y; tlo = t; }
+    }
+    sappend(&r->line, "ok %s%s%s: max wide %.2f (t=%gs), tall %.2f (t=%gs), long %.2f (t=%gs), footprint %.2f (t=%gs), reach %.2f (t=%gs), lowest %.3f (t=%gs); %d samples",
+            m.id, an ? " " : "", an ? an : "", mw, tw, mh, th, ml, tl, mf, tf, mr, tr, mlo, tlo, nf);
+    emodel_free(&m);
+}
+
+/* entity seam ID FROM TO: does TO start on the pose FROM ends on? ("rest" = no animation) */
+static void ent_seam_cmd(Reply *r, char **a, int n) {
+    if (n != 5) ERR("usage: entity seam ID FROM TO   (animation names, or rest)");
+    EModel m;
+    if (ent_load(a[2], &m, NULL)) { sappend(&r->line, "err %s", m.err); emodel_free(&m); return; }
+    const char *fa = strcmp(a[3], "rest") ? a[3] : NULL, *ta = strcmp(a[4], "rest") ? a[4] : NULL;
+    char err[512];
+    float fl = fa ? ent_anims_len(&m, fa, err, sizeof err) : 0;
+    if (fl < 0 || (ta && ent_anims_len(&m, ta, err, sizeof err) < 0)) { emodel_free(&m); ERR("%s", err); }
+    int loop = 0;
+    for (int i = 0; fa && i < m.na; i++) if (!strcmp(m.a[i].name, fa)) loop = m.a[i].loop;
+    size_t np = (size_t)(m.np ? m.np : 1);
+    float (*e)[9] = calloc(np, sizeof *e), (*s0)[9] = calloc(np, sizeof *s0), (*mid)[9] = calloc(np, sizeof *mid);
+    ent_offsets(&m, fa, fl, e);
+    ent_offsets(&m, ta, 0, s0);
+    r->has_data = 1;
+    sappend(&r->data, "# part  pos jump (px)  rot jump (deg)  scale jump   from %s's %s to %s's start\n", a[3], fa ? (loop ? "cycle end" : "end") : "pose", a[4]);
+    float wp = 0, wr = 0, ws = 0;
+    int bad = 0;
+    for (int i = 0; i < m.np; i++) {
+        float dp = 0, dr = 0, ds = 0;
+        for (int k = 0; k < 3; k++) {
+            dp = fmaxf(dp, fabsf(e[i][k] - s0[i][k]));
+            dr = fmaxf(dr, fabsf(e[i][3 + k] - s0[i][3 + k]) * 57.29578f);
+            ds = fmaxf(ds, fabsf(e[i][6 + k] - s0[i][6 + k]));
+        }
+        wp = fmaxf(wp, dp); wr = fmaxf(wr, dr); ws = fmaxf(ws, ds);
+        if (dp > 0.05f || dr > 0.5f || ds > 0.005f) { bad++; sappend(&r->data, "%-24s %8.2f %10.2f %10.3f\n", m.p[i].name, dp, dr, ds); }
+    }
+    /* a loop can be left anywhere in its cycle: the worst jump over it */
+    float lp = 0, lr = 0, lt = 0;
+    if (loop && fl > 0)
+        for (int q = 0; q < 40; q++) {
+            float t = fl * q / 40.0f, cp = 0, cr = 0;
+            ent_offsets(&m, fa, t, mid);
+            for (int i = 0; i < m.np; i++)
+                for (int k = 0; k < 3; k++) { cp = fmaxf(cp, fabsf(mid[i][k] - s0[i][k])); cr = fmaxf(cr, fabsf(mid[i][3 + k] - s0[i][3 + k]) * 57.29578f); }
+            if (cr > lr || (cr == lr && cp > lp)) { lp = cp; lr = cr; lt = t; }
+        }
+    free(e); free(s0); free(mid);
+    if (!bad) sappend(&r->data, "(every part within 0.05 px, 0.5 deg)\n");
+    sappend(&r->line, "ok %s %s -> %s: %s (largest jump %.2f px, %.2f deg, scale %.3f)", m.id, a[3], a[4], bad ? "jumps" : "joins", wp, wr, ws);
+    if (loop) sappend(&r->line, "; left mid-cycle the worst is %.2f px, %.2f deg (at %gs)", lp, lr, lt);
+    emodel_free(&m);
+}
+
+/* a bone name with left and right swapped (left_arm <-> right_arm, leftArm <-> rightArm) */
+static void lr_swap(const char *in, char *out, size_t on) {
+    size_t o = 0;
+    for (const char *p = in; *p && o + 6 < on;) {
+        if (!strncmp(p, "left", 4)) { memcpy(out + o, "right", 5); o += 5; p += 4; }
+        else if (!strncmp(p, "right", 5)) { memcpy(out + o, "left", 4); o += 4; p += 5; }
+        else if (!strncmp(p, "Left", 4)) { memcpy(out + o, "Right", 5); o += 5; p += 4; }
+        else if (!strncmp(p, "Right", 5)) { memcpy(out + o, "Left", 4); o += 4; p += 5; }
+        else out[o++] = *p++;
+    }
+    out[o] = 0;
+}
+static void mirror_vec(J *v, int target) {
+    if (!v || v->t != J_ARR || v->n < 3) return;
+    for (int i = 0; i < 3; i++) {
+        J *x = v->items[i];
+        if (!x || x->t != J_NUM) continue;
+        if ((target == 0 && i == 0) || (target == 1 && i > 0)) x->num = x->num == 0 ? 0 : -x->num;
+    }
+}
+
+/* entity mirror ID SRC DST [--force]: DST = SRC across the model's x axis (left <-> right) */
+static void ent_mirror_cmd(Reply *r, char **a, int n) {
+    int force = take_flag(a, &n, "--force");
+    if (n != 5) ERR("usage: entity mirror ID SRC DST [--force]   (DST = SRC with left and right swapped)");
+    RId rid;
+    char p[PATH_MAX];
+    if (rid_parse(a[2], &rid, NULL) || !res_find("cube/entity", &rid, ".json", p, sizeof p, NULL)) ERR("entity %s not found", a[2]);
+    EModel m;
+    if (ent_load(a[2], &m, NULL)) { sappend(&r->line, "err %s", m.err); emodel_free(&m); return; }
+    if (m.src == 2) { emodel_free(&m); ERR("%s is vanilla, not in the project", a[2]); }
+    char e[300];
+    J *j = json_load(p, e, sizeof e), *as = jget(j, "animations"), *sa = jget(as, a[3]);
+    if (!sa) { json_free(j); emodel_free(&m); ERR("%s has no animation %s", a[2], a[3]); }
+    if (jget(as, a[4]) && !force) { json_free(j); emodel_free(&m); ERR("%s already has %s (--force replaces it)", a[2], a[4]); }
+    Str w = {0};
+    json_write(&w, sa, 0);
+    J *c = json_parse(w.buf, w.len, e, sizeof e);
+    sfree(&w);
+    J *bs = jget(c, "bones");
+    int renamed = 0, kept = 0;
+    for (int b = 0; bs && bs->t == J_OBJ && b < bs->n; b++) {
+        char nn[200];
+        lr_swap(bs->keys[b], nn, sizeof nn);
+        if (strcmp(nn, bs->keys[b])) {
+            if (ent_find_part(&m, nn) < 0) { kept++; snprintf(nn, sizeof nn, "%s", bs->keys[b]); }
+            else { free(bs->keys[b]); bs->keys[b] = strdup(nn); renamed++; }
+        }
+        J *bj = bs->items[b];
+        for (int ch = 0; bj && bj->t == J_OBJ && ch < bj->n; ch++) {
+            int tg = !strcmp(bj->keys[ch], "position") ? 0 : !strcmp(bj->keys[ch], "rotation") ? 1 : 2;
+            J *ks = bj->items[ch];
+            for (int q = 0; ks && ks->t == J_ARR && q < ks->n; q++) {
+                J *k = ks->items[q];
+                if (k->t == J_ARR) for (int i = 1; i < k->n; i++) mirror_vec(k->items[i], tg);
+                else if (k->t == J_OBJ) { mirror_vec(jget(k, "v"), tg); mirror_vec(jget(k, "pre"), tg); }
+            }
+        }
+    }
+    jset(as, a[4], c);
+    char out[PATH_MAX];
+    int rc = write_json_res("cube/entity", &rid, j, out, sizeof out);
+    json_free(j);
+    emodel_free(&m);
+    if (rc) ERR("cannot write %s", out);
+    scene_rebuild();
+    sappend(&r->line, "ok %s: %s = %s mirrored (%d bone%s swapped left/right%s)", a[2], a[4], a[3], renamed, renamed == 1 ? "" : "s",
+            kept ? ", some left/right names had no counterpart and were kept" : "");
 }
 
 static void ent_info(Reply *r, const char *id) {
@@ -986,7 +1191,11 @@ static void ent_export(Reply *r, char **a, int n) {
     char cn[128], an[160];
     if (cls) snprintf(cn, sizeof cn, "%s", cls);
     else { char b[120]; camel(base, b, sizeof b, 1); snprintf(cn, sizeof cn, "%sModel", b); }
-    { char b[120]; snprintf(b, sizeof b, "%s", cn); size_t l = strlen(b); if (l > 5 && !strcmp(b + l - 5, "Model")) b[l - 5] = 0; snprintf(an, sizeof an, "%sAnimation", b); }
+    char sn[160];
+    { char b[120]; snprintf(b, sizeof b, "%s", cn); size_t l = strlen(b); if (l > 5 && !strcmp(b + l - 5, "Model")) b[l - 5] = 0; snprintf(an, sizeof an, "%sAnimation", b); snprintf(sn, sizeof sn, "%sRenderState", b); }
+    int nst = 0; /* animations other than walk play from AnimationStates in a render state of their own */
+    for (int i = 0; i < m.na; i++) if (strcmp(m.a[i].name, "walk")) nst++;
+    const char *stype = nst ? sn : "LivingEntityRenderState";
     char pdir[PATH_MAX];
     snprintf(pdir, sizeof pdir, "%s/%s", dir, pkg);
     for (char *p = pdir + strlen(dir) + 1; *p; p++) if (*p == '.') *p = '/';
@@ -1005,10 +1214,13 @@ static void ent_export(Reply *r, char **a, int n) {
     sappend(&o, "import net.minecraft.resources.Identifier;\n\n");
     sappend(&o, "/**\n * Generated by cube from %s (assets/%s/cube/entity/%s.json): edit that file and export again.\n"
                 " * Register the layer on the client: EntityModelLayerRegistry.registerModelLayer(%s.LAYER, %s::createBodyLayer);\n"
-                " * Render with TEXTURE; walk/idle animations (if any) are applied in setupAnim, the rest are public to drive\n"
-                " * from AnimationStates in your render state.\n */\n",
-            m.id, rid.ns, rid.path, cn, cn);
-    sappend(&o, "public class %s extends EntityModel<LivingEntityRenderState> {\n", cn);
+                " * Render with TEXTURE.%s\n */\n",
+            m.id, rid.ns, rid.path, cn, cn,
+            nst ? "\n * Animations: walk (if any) follows the walk cycle; each other one plays while its AnimationState in the render\n"
+                  " * state runs: keep matching AnimationStates on the entity, start/stop them there (e.g. idleAnimationState.startIfStopped(tickCount)),\n"
+                  " * and copy them in the renderer's extractRenderState (state.idleAnimationState.copyFrom(entity.idleAnimationState))."
+                : "");
+    sappend(&o, "public class %s extends EntityModel<%s> {\n", cn, stype);
     sappend(&o, "\tpublic static final ModelLayerLocation LAYER = new ModelLayerLocation(Identifier.fromNamespaceAndPath(\"%s\", \"%s\"), \"main\");\n", rid.ns, rid.path);
     if (m.tex[0]) {
         RId tr;
@@ -1112,14 +1324,14 @@ static void ent_export(Reply *r, char **a, int n) {
         }
     }
     sappend(&o, "\t\treturn LayerDefinition.create(mesh, %d, %d);\n\t}\n\n", m.tw, m.th);
-    sappend(&o, "\t@Override\n\tpublic void setupAnim(LivingEntityRenderState state) {\n\t\tsuper.setupAnim(state);\n");
+    sappend(&o, "\t@Override\n\tpublic void setupAnim(%s state) {\n\t\tsuper.setupAnim(state);\n", stype);
     int head = ent_find_part(&m, "head");
     if (head >= 0) sappend(&o, "\t\tthis.head.yRot += state.yRot * ((float) Math.PI / 180.0F);\n\t\tthis.head.xRot += state.xRot * ((float) Math.PI / 180.0F);\n");
     for (int i = 0; i < m.na; i++) {
         char b[80];
         camel(m.a[i].name, b, sizeof b, 0);
         if (!strcmp(m.a[i].name, "walk")) sappend(&o, "\t\tthis.walkAnimation.applyWalk(state.walkAnimationPos, state.walkAnimationSpeed, 1.0F, 1.0F);\n");
-        else if (!strcmp(m.a[i].name, "idle")) sappend(&o, "\t\tthis.idleAnimation.apply((long) (state.ageInTicks * 50.0F), 1.0F);\n");
+        else sappend(&o, "\t\tthis.%sAnimation.apply(state.%sAnimationState, state.ageInTicks);\n", b, b);
     }
     sappend(&o, "\t}\n}\n");
     char mpath[PATH_MAX], apath[PATH_MAX];
@@ -1162,13 +1374,30 @@ static void ent_export(Reply *r, char **a, int n) {
         rc = write_file(apath, o.buf, o.len);
         sfree(&o);
     }
+    char spath[PATH_MAX];
+    snprintf(spath, sizeof spath, "%s/%s.java", pdir, sn);
+    if (!rc && nst) {
+        sappend(&o, "package %s;\n\nimport net.minecraft.client.renderer.entity.state.LivingEntityRenderState;\nimport net.minecraft.world.entity.AnimationState;\n\n"
+                    "/** Generated by cube from %s: one AnimationState per animation of %s (walk follows the walk cycle instead). */\n"
+                    "public class %s extends LivingEntityRenderState {\n", pkg, m.id, cn, sn);
+        for (int i = 0; i < m.na; i++) {
+            if (!strcmp(m.a[i].name, "walk")) continue;
+            char b[80];
+            camel(m.a[i].name, b, sizeof b, 0);
+            sappend(&o, "\tpublic final AnimationState %sAnimationState = new AnimationState();\n", b);
+        }
+        sappend(&o, "}\n");
+        rc = write_file(spath, o.buf, o.len);
+        sfree(&o);
+    }
     free(fn);
     if (rc) { emodel_free(&m); ERR("cannot write under %s", pdir); }
     r->has_data = 1;
     sappend(&r->data, "%s\n", mpath);
     if (m.na) sappend(&r->data, "%s\n", apath);
+    if (nst) sappend(&r->data, "%s\n", spath);
     if (m.warn.len) sappend(&r->data, "warnings\n%s", m.warn.buf);
-    sappend(&r->line, "ok %s%s", cn, m.na ? " + animations" : "");
+    sappend(&r->line, "ok %s%s%s", cn, m.na ? " + animations" : "", nst ? " + render state" : "");
     emodel_free(&m);
 }
 
@@ -1278,6 +1507,9 @@ static void cmd_entity(Reply *r, char **a, int n, const char *payload, size_t pl
         return;
     }
     if (n == 3 && !strcmp(a[1], "info")) { ent_info(r, a[2]); return; }
+    if (n >= 2 && !strcmp(a[1], "size")) { ent_size_cmd(r, a, n); return; }
+    if (n >= 2 && !strcmp(a[1], "seam")) { ent_seam_cmd(r, a, n); return; }
+    if (n >= 2 && !strcmp(a[1], "mirror")) { ent_mirror_cmd(r, a, n); return; }
     if (n >= 2 && !strcmp(a[1], "faces")) { ent_faces_cmd(r, a, n); return; }
     if (n >= 2 && !strcmp(a[1], "uvpack")) { ent_uvpack(r, a, n); return; }
     if (n >= 2 && !strcmp(a[1], "paint")) { ent_paint(r, a, n); return; }
@@ -1371,7 +1603,7 @@ static void cmd_entity(Reply *r, char **a, int n, const char *payload, size_t pl
         sappend(&r->line, "ok removed %s", p);
         return;
     }
-    ERR("usage: entity list|get|set|new|delete|info|faces|uvpack|map|paint|export (cube -h)");
+    ERR("usage: entity list|get|set|new|delete|info|size|seam|mirror|faces|uvpack|map|paint|export (cube -h)");
 }
 
 /* show entity ID [--anim A,B] [--yaw D] [--time S] [--texture TEX] [--player] */
@@ -1463,9 +1695,12 @@ static void render_entity(Reply *r, char **a, int n) {
             if (!strcmp(VIEWS[vl[v]].name, "scale")) {
                 EModel *m = ent_get(ids[e]);
                 V3 lo = v3(0, 0, 0), hi = lo;
-                if (!m->err[0]) ent_bbox_rest(m, &lo, &hi);
-                snprintf(lb, sizeof lb, "%s  %.2f tall", ids[e], hi.y);
-                sappend(&r->data, "%s: %.2f wide x %.2f tall x %.2f long blocks at rest%s%s\n", ids[e], hi.x - lo.x, hi.y, hi.z - lo.z,
+                const char *pa = eshow.anims[0] ? eshow.anims : NULL;
+                if (!m->err[0]) ent_bbox_at(m, pa, toff, &lo, &hi);
+                char when[200] = "at rest";
+                if (pa) snprintf(when, sizeof when, "as %s at %gs", pa, toff);
+                snprintf(lb, sizeof lb, "%s  %.2f tall%s%s", ids[e], hi.y, pa ? " " : "", pa ? when : "");
+                sappend(&r->data, "%s: %.2f wide x %.2f tall x %.2f long blocks %s%s%s\n", ids[e], hi.x - lo.x, hi.y, hi.z - lo.z, when,
                         scene_note.len ? "; note: " : "", scene_note.len ? scene_note.buf : "");
             } else snprintf(lb, sizeof lb, "%s", VIEWS[vl[v]].name);
             draw_label(sh.px, sh.w, sh.h, x + 4, y + cell + 4, cell - 8, lb, 0xd8d8d8);
@@ -1485,6 +1720,219 @@ static void render_entity(Reply *r, char **a, int n) {
 }
 
 /* ------------------------------------------------------------ check */
+
+/* ------------------------------------------------------------ mob texture style */
+
+/* the texels a model's faces use, scaled to the texture file */
+static void ent_tex_mask(const EModel *m, const Tex *t, unsigned char *mask) {
+    float sx = m->tw > 0 ? (float)t->w / m->tw : 1, sy = m->th > 0 ? (float)t->h / m->th : 1;
+    for (int i = 0; i < m->nc; i++) {
+        EFace f[6];
+        int nf = ent_faces(&m->c[i], f);
+        for (int k = 0; k < nf; k++) {
+            float x0 = f[k].x, y0 = f[k].y, x1 = f[k].x + f[k].w, y1 = f[k].y + f[k].h;
+            if (x1 < x0) { float q = x0; x0 = x1; x1 = q; }
+            if (y1 < y0) { float q = y0; y0 = y1; y1 = q; }
+            for (int y = (int)floorf(y0 * sy); y < (int)ceilf(y1 * sy); y++)
+                for (int x = (int)floorf(x0 * sx); x < (int)ceilf(x1 * sx); x++)
+                    if (x >= 0 && y >= 0 && x < t->w && y < t->h) mask[(size_t)y * t->w + x] = 1;
+        }
+    }
+}
+
+/* style of only the texels the faces use (frame 0): unused sheet area doesn't count */
+static Style ent_masked_style(const Tex *t, const unsigned char *mask) {
+    uint32_t *c = malloc(sizeof(uint32_t) * (size_t)t->w * t->h);
+    for (size_t i = 0; i < (size_t)t->w * t->h; i++) c[i] = mask[i] ? t->px[i] : 0;
+    Style st = style_of(c, t->w, t->w, t->h);
+    free(c);
+    return st;
+}
+
+/* every model of NS (project, or the vanilla dir) whose texture is T: their face masks */
+static int ent_mask_for(const char *root, Tex *t, unsigned char *mask) {
+    char ad[PATH_MAX];
+    snprintf(ad, sizeof ad, "%s/assets", root);
+    DIR *d = opendir(ad);
+    struct dirent *de;
+    int used = 0;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char kd[PATH_MAX];
+        snprintf(kd, sizeof kd, "%s/%s/cube/entity", ad, de->d_name);
+        List l = {0};
+        walk(kd, "", ".json", &l);
+        for (int i = 0; i < l.n; i++) {
+            char id[600];
+            snprintf(id, sizeof id, "%s:%s", de->d_name, l.v[i]);
+            EModel *m = ent_get(id);
+            if (m->err[0] || !m->tex[0] || tex_get(m->tex) != t) continue;
+            ent_tex_mask(m, t, mask);
+            used++;
+        }
+        list_free(&l);
+    }
+    if (d) closedir(d);
+    return used;
+}
+
+/* vanilla baseline: every vanilla mob sheet, masked to the faces that use it */
+static struct { int n; char **name; Style *st; double p5[NMET], p50[NMET], p95[NMET]; int done; } EB;
+static void entity_baseline(void) {
+    if (EB.done) return;
+    EB.done = 1;
+    char kd[PATH_MAX];
+    snprintf(kd, sizeof kd, "%s/assets/minecraft/cube/entity", S.vanilla);
+    List l = {0};
+    walk(kd, "", ".json", &l);
+    EB.name = calloc((size_t)l.n + 1, sizeof(char *));
+    EB.st = calloc((size_t)l.n + 1, sizeof(Style));
+    Tex **seen = calloc((size_t)l.n + 1, sizeof(Tex *));
+    int nseen = 0;
+    for (int i = 0; i < l.n; i++) {
+        char id[600];
+        snprintf(id, sizeof id, "minecraft:%s", l.v[i]);
+        EModel *m = ent_get(id);
+        if (m->err[0] || !m->tex[0] || m->translucent) continue;
+        Tex *t = tex_get(m->tex);
+        if (!t->src || t->w * m->th != t->h * m->tw) continue;
+        int dup = 0;
+        for (int k = 0; k < nseen; k++) if (seen[k] == t) dup = 1;
+        if (dup) continue;
+        seen[nseen++] = t;
+        unsigned char *mask = calloc((size_t)t->w * t->h, 1);
+        ent_tex_mask(m, t, mask);
+        Style st = ent_masked_style(t, mask);
+        free(mask);
+        if (!st.ok) continue;
+        const char *nm = strchr(t->id, ':') ? strchr(t->id, ':') + 1 : t->id;
+        EB.name[EB.n] = strdup(!strncmp(nm, "entity/", 7) ? nm + 7 : nm);
+        EB.st[EB.n++] = st;
+    }
+    free(seen);
+    list_free(&l);
+    if (!EB.n) return;
+    double *v = malloc(sizeof(double) * EB.n);
+    for (int k = 0; k < NMET; k++) {
+        for (int i = 0; i < EB.n; i++) v[i] = EB.st[i].m[k];
+        qsort(v, (size_t)EB.n, sizeof *v, dcmp);
+        EB.p5[k] = v[(int)(0.05 * (EB.n - 1) + 0.5)];
+        EB.p50[k] = v[(int)(0.50 * (EB.n - 1) + 0.5)];
+        EB.p95[k] = v[(int)(0.95 * (EB.n - 1) + 0.5)];
+    }
+    free(v);
+}
+
+static int entity_style_line(Str *o, Tex *t, int verbose) {
+    entity_baseline();
+    unsigned char *mask = calloc((size_t)t->w * t->h, 1);
+    int used = ent_mask_for(S.project, t, mask);
+    if (!used && t->src == 2) used = ent_mask_for(S.vanilla, t, mask);
+    if (!used) memset(mask, 1, (size_t)t->w * t->h); /* no model names it: the whole sheet */
+    Style s = ent_masked_style(t, mask);
+    free(mask);
+    if (!s.ok) { sappend(o, "%-36s  (mostly transparent: a glow or overlay layer, skipped)\n", t->id); return 0; }
+    int hl[NMET], f = 0;
+    for (int k = 0; k < NMET; k++) {
+        hl[k] = 0;
+        if (!EB.n) continue;
+        if (s.m[k] > EB.p95[k] + 1e-9) hl[k] = 1;
+        else if (s.m[k] < EB.p5[k] - 1e-9) hl[k] = -1;
+        if (hl[k] && !(hl[k] < 0 && (k == M_STEPS || k == M_SPECKLE || k == M_COLOURS))) f++;
+        else hl[k] = 0;
+    }
+    sappend(o, "%-36s %s  %dx%d mob sheet%s  colours %d  steps %.2f  same %.2f  speckle %.2f  contrast %.1f%s\n", t->id,
+            f == 0 ? "ok       " : f == 1 ? "check    " : "off-style", t->w, t->h, used ? "" : " (no model uses it)", (int)s.m[M_COLOURS], s.m[M_STEPS],
+            s.m[M_SAME], s.m[M_SPECKLE], s.m[M_CONTRAST], t->src == 2 ? "  (vanilla)" : "");
+    for (int k = 0; k < NMET; k++)
+        if (hl[k])
+            sappend(o, "    %s %s (vanilla mobs p5..p95 %.3g..%.3g, median %.3g): %s\n", MET_NAME[k], hl[k] > 0 ? "high" : "low", EB.p5[k], EB.p95[k],
+                    EB.p50[k], met_hint(k, hl[k] > 0));
+    if (verbose || f) {
+        int best[5], nb = 0;
+        double bd[5];
+        for (int i = 0; i < EB.n; i++) {
+            double d = 0;
+            for (int k = 0; k < NMET; k++) { double x = met_norm(k, s.m[k]) - met_norm(k, EB.st[i].m[k]); d += x * x; }
+            d += pow((s.luma - EB.st[i].luma) / 60.0, 2);
+            if (nb == 5 && d >= bd[4]) continue;
+            int j = nb < 5 ? nb++ : 4;
+            while (j > 0 && bd[j - 1] > d) { bd[j] = bd[j - 1]; best[j] = best[j - 1]; j--; }
+            bd[j] = d; best[j] = i;
+        }
+        sappend(o, "    nearest vanilla mob sheets by these numbers: ");
+        for (int i = 0; i < nb; i++) sappend(o, "%s%s", i ? ", " : "", EB.name[best[i]]);
+        sappend(o, "\n");
+    }
+    return f;
+}
+
+/* two convex quads in one plane overlap by more than a sliver (separating axes) */
+static int quads_overlap(const V3 *a, const V3 *b, V3 n) {
+    V3 u = vsub(a[1], a[0]);
+    float ul = vlen(u);
+    if (ul < 1e-7f) return 0;
+    u = vscale(u, 1 / ul);
+    V3 v = vcross(n, u);
+    float pa[4][2], pb[4][2];
+    for (int i = 0; i < 4; i++) { pa[i][0] = dot(a[i], u); pa[i][1] = dot(a[i], v); pb[i][0] = dot(b[i], u); pb[i][1] = dot(b[i], v); }
+    for (int s2 = 0; s2 < 2; s2++)
+        for (int e = 0; e < 4; e++) {
+            const float (*P)[2] = s2 ? (const float(*)[2])pb : (const float(*)[2])pa;
+            float ax = -(P[(e + 1) % 4][1] - P[e][1]), ay = P[(e + 1) % 4][0] - P[e][0], al = sqrtf(ax * ax + ay * ay);
+            if (al < 1e-9f) continue;
+            ax /= al; ay /= al;
+            float amin = 1e9f, amax = -1e9f, bmin = 1e9f, bmax = -1e9f;
+            for (int i = 0; i < 4; i++) {
+                float x = pa[i][0] * ax + pa[i][1] * ay, y = pb[i][0] * ax + pb[i][1] * ay;
+                amin = fminf(amin, x); amax = fmaxf(amax, x); bmin = fminf(bmin, y); bmax = fmaxf(bmax, y);
+            }
+            if (fminf(amax, bmax) - fmaxf(amin, bmin) < 0.5f / 16) return 0; /* slivers under half a pixel (vanilla legs overlap 0.2) go unseen */
+        }
+    return 1;
+}
+
+/* faces of different cubes in the same plane, facing the same way, overlapping: they flicker in game */
+static void check_zfight(Chk *c, const char *file, const EModel *m) {
+    M4 *mx = malloc(sizeof(M4) * (size_t)(m->np ? m->np : 1));
+    ent_pose(m, NULL, 0, ent_root(m, v3(0, 0, 0), 0), mx);
+    int q0 = nquad, *cq = malloc(sizeof(int) * (size_t)(m->nc + 1));
+    Tex *tt = tex_get(m->tex[0] ? m->tex : "minecraft:missingno");
+    for (int k = 0; k < m->nc; k++) { cq[k] = nquad; ent_cube_quads(&mx[m->c[k].part], m, &m->c[k], tt, EK_BODY, 0); }
+    cq[m->nc] = nquad;
+    int found = 0;
+    for (int ca = 0; ca < m->nc; ca++)
+        for (int cb = ca + 1; cb < m->nc; cb++) {
+            int hit = 0;
+            V3 hn = v3(0, 0, 0);
+            for (int qa = cq[ca]; qa < cq[ca + 1] && !hit; qa++) {
+                const V3 *A = quads[qa].p;
+                V3 na = vcross(vsub(A[1], A[0]), vsub(A[2], A[0]));
+                if (vlen(na) < 1e-9f) continue;
+                na = vscale(na, 1 / vlen(na));
+                for (int qb = cq[cb]; qb < cq[cb + 1] && !hit; qb++) {
+                    const V3 *B = quads[qb].p;
+                    V3 nb = vcross(vsub(B[1], B[0]), vsub(B[2], B[0]));
+                    if (vlen(nb) < 1e-9f) continue;
+                    nb = vscale(nb, 1 / vlen(nb));
+                    if (dot(na, nb) < 0.9995f || fabsf(dot(na, vsub(B[0], A[0]))) > 0.01f / 16) continue;
+                    hit = quads_overlap(A, B, na);
+                    if (hit) hn = na;
+                }
+            }
+            if (hit && found++ < 6) {
+                /* the creature's own face names (yaw 0 faces +z: its front is +z, its left is +x) */
+                const char *fw = fabsf(hn.y) > 0.7f ? (hn.y > 0 ? "top" : "bottom") : fabsf(hn.z) > 0.7f ? (hn.z > 0 ? "front" : "back")
+                               : fabsf(hn.x) > 0.7f ? (hn.x > 0 ? "left" : "right") : "slanted";
+                ck(c, 0, file, "part %s cube %d and part %s cube %d: %s faces in the same plane overlap at rest: they flicker (z-fighting) unless code poses them apart; move one by a pixel or give it \"inflate\"",
+                   m->p[m->c[ca].part].name, ca - m->p[m->c[ca].part].c0, m->p[m->c[cb].part].name, cb - m->p[m->c[cb].part].c0, fw);
+            }
+        }
+    if (found > 6) ck(c, 0, file, "... %d more flickering face pairs", found - 6);
+    nquad = q0;
+    free(cq);
+    free(mx);
+}
 
 static int check_entities(Chk *c) {
     int count = 0;
@@ -1557,6 +2005,7 @@ static int check_entities(Chk *c) {
             if (overl > 1) ck(c, 1, file, "... %d more shared texels", overl - 1);
             free(own);
             if (!m.has_hit) ck(c, 0, file, "no \"hitbox\" [width, height]: the size the EntityType will need");
+            if (!m.translucent) check_zfight(c, file, &m); /* overlays (armor, slime shells) sit on purpose */
             emodel_free(&m);
         }
         list_free(&l);

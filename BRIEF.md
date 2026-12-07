@@ -164,18 +164,23 @@ Java model and animation classes. Every vanilla mob is there to compare with (`c
   numpy+PIL from those rectangles, or block colours in fast with `entity paint`. Borrow palette structure
   from a vanilla mob of the same material (`cube texture palette minecraft:entity/zombie/zombie`). Mob
   textures shade more than blocks (darker undersides and seams, lighter top edges) but still read as a few
-  flat ramps, not noise.
+  flat ramps, not noise. `cube lint texture ns:entity/...` scores the texels your faces use against
+  every vanilla mob sheet.
 - **Glowing eyes** go on a separate `glow` texture (transparent except the glowing pixels), drawn full
   bright over the model like spider and enderman eyes. It is the only way to see something in the dark.
 - **Animate with keyframes** (`animations`: rotation degrees, position pixels with +y up, scale
-  factors; linear or catmullrom). `idle` and `walk` are wired into the export's setupAnim; others are
-  left for the mob's AnimationStates. `cube show entity ID --anim walk` then `render ticks` / `render gif`
-  shows the motion; check feet don't slide through the floor and joints don't open gaps.
+  factors; linear or catmullrom). The export plays `walk` from the walk cycle and every other
+  animation from its own AnimationState, so the mob's code chooses what runs. `cube show entity ID
+  --anim walk` then `render ticks` / `render gif` shows the motion; check feet don't slide through the
+  floor and joints don't open gaps. `entity size ID --anim A` gives the extent at every tick (does it fit
+  the corridor at its widest?); `entity seam ID A B` shows whether B starts where A ends (one-shot
+  animations that follow each other must join); `entity mirror ID SRC DST` makes the other-side version.
 - **Judge it where it lives.** `scene entity X Y Z ID --yaw D --anim A --time S` stands it in a scene,
   lit by the light at its eyes, with its shadow; `light fog` adds the dimension's fog. Look from the
   player's eye height at the distances it will be met, in its real light, including the dark.
 - `cube check` validates entity files (uvs off the sheet, texels shared by accident, see-through faces,
-  animations naming missing parts, texture size mismatches).
+  faces of different cubes in one plane that flicker, animations naming missing parts, texture size
+  mismatches).
 
 ## What cube does not do, and what to use instead
 
