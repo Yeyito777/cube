@@ -7201,7 +7201,19 @@ static int entity_dump(const char *ver, const char *jar, const char *out, const 
     if (mkdirs_for(src) || write_file(src, ENTITYDUMP_JAVA, strlen(ENTITYDUMP_JAVA))) { fprintf(stderr, "cube: cannot write %s\n", src); return 1; }
     fprintf(stderr, "cube: dumping vanilla entity models with java\n");
     char *cv[] = {"java", src, (char *)jar, vj, ents, texs_, NULL};
+    char cwd[PATH_MAX];
+    int back = getcwd(cwd, sizeof cwd) != NULL;
+    if (chdir(dir)) back = 0; /* the game's logging writes logs/ into the working directory */
     int rc = run(cv);
+    if (back && chdir(cwd)) perror("cube: chdir");
+    char lg[PATH_MAX];
+    snprintf(lg, sizeof lg, "%s/logs/latest.log", dir); unlink(lg);
+    snprintf(lg, sizeof lg, "%s/logs", dir);
+    DIR *ld = opendir(lg);
+    struct dirent *le;
+    while (ld && (le = readdir(ld))) if (le->d_name[0] != '.') { char f[PATH_MAX]; snprintf(f, sizeof f, "%s/%s", lg, le->d_name); unlink(f); }
+    if (ld) closedir(ld);
+    rmdir(lg);
     unlink(src); rmdir(dir);
     if (strstr(vj, ".version.json")) unlink(vj);
     if (rc) fprintf(stderr, "cube: entity dump failed (%d)\n", rc);

@@ -2,3 +2,4 @@ cube
 brief.h
 entitydump.h
 *.o
+logs/
