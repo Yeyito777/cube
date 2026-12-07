@@ -117,10 +117,16 @@ Every item is a choice, made explicitly; `cube item presets` lists how items can
   `item presets`): guns in side profile facing south, barrel to +X, sights up (pistols 16 px
   long, rifles 32 px from x -8 to 24); tridents and staffs upright, tip up, y -15..16,
   centred on x 8, z 8; tools like the sprite, diagonally in the XY plane.
+  Two shortcuts for 3D items: `cube model extrude` turns side-profile sprites (one per
+  thickness: frame 2 px, cylinder 4 px) into the model, so it matches the icon exactly
+  and only the edges are left to paint; `cube model uvpack` gives every face of a
+  hand-built model its own region of one sheet at 16 px per block and lists the regions,
+  so faces can be painted by script.
 - **Look at every context:** `cube render item PATH NAME` draws first person with the
   hotbar (both hands), third person on a player, inventory slots at 1x-10x, the ground, an
   item frame and the head. First person, inventory, frame, ground and third person were
-  checked pixel by pixel against the game. Judge first person hardest, since it is on screen
+  checked pixel by pixel against the game. Several items in one call give a row each:
+  put yours next to vanilla ones (`render item PATH mymod:pistol,crossbow`). Judge first person hardest, since it is on screen
   the whole time an item is held: the item sits in the lower right, does not cover the
   crosshair, and things that aim point at it. Fine-tune with `cube item display ID CONTEXT
   rotation=... translation=... scale=...` and render again. `cube item get ID` shows what

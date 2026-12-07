@@ -135,7 +135,7 @@ static void cam_orbit(float yaw_deg, float elev_deg, float dist) {
 static void cam_frame(float yaw_deg, float elev_deg) {
     float rad_ = S.extent * 0.87f;
     float d = rad_ / sinf(rad(S.cam.fov) * 0.5f) * 1.05f;
-    if (S.extent <= 1.01f) d = 2.7f;
+    if (S.extent == 1.0f) d = 2.7f; /* a single block; bare item models set their own extent */
     cam_orbit(yaw_deg, elev_deg, d);
 }
 
@@ -1019,6 +1019,21 @@ static void scene_rebuild(void) {
         S.target = v3(0, 0, 0);
         S.floor_y = -0.5f;
         S.extent = 1;
+        if (show.kind == SHOW_MODEL && nquad) { /* small models (items, parts) are framed by their own size */
+            V3 lo = v3(1e9f, 1e9f, 1e9f), hi = v3(-1e9f, -1e9f, -1e9f);
+            for (int i = 0; i < nquad; i++)
+                for (int k = 0; k < 4; k++) {
+                    V3 q = quads[i].p[k];
+                    lo = v3(fminf(lo.x, q.x), fminf(lo.y, q.y), fminf(lo.z, q.z));
+                    hi = v3(fmaxf(hi.x, q.x), fmaxf(hi.y, q.y), fmaxf(hi.z, q.z));
+                }
+            V3 sz = vsub(hi, lo);
+            int cubeish = sz.x > 0.95f && sz.y > 0.95f && sz.z > 0.95f && sz.x < 1.05f && sz.y < 1.05f && sz.z < 1.05f;
+            if (!cubeish) {
+                S.target = vscale(vadd(lo, hi), 0.5f);
+                S.extent = fmaxf(0.2f, vlen(sz) * 0.5f / 0.87f);
+            }
+        }
         if (show.kind == SHOW_MODEL)
             snprintf(scene_desc, sizeof scene_desc, "model %s%s", show.id, show.vx || show.vy ? " (rotated)" : "");
         else {
@@ -2057,7 +2072,20 @@ static void item_build(void) {
     S.floor_y = -0.5f;
     S.extent = 1;
     if (cx < 0) { /* the model alone, untransformed */
+        int f0 = nquad;
         for (int i = 0; i < ids.n; i++) build_model(ids.v[i], 0, 0);
+        if (nquad > f0) {
+            V3 lo = v3(1e9f, 1e9f, 1e9f), hi = v3(-1e9f, -1e9f, -1e9f);
+            for (int i = f0; i < nquad; i++)
+                for (int k = 0; k < 4; k++) {
+                    V3 q = quads[i].p[k];
+                    lo = v3(fminf(lo.x, q.x), fminf(lo.y, q.y), fminf(lo.z, q.z));
+                    hi = v3(fmaxf(hi.x, q.x), fmaxf(hi.y, q.y), fmaxf(hi.z, q.z));
+                }
+            S.target = vscale(vadd(lo, hi), 0.5f);
+            S.extent = fmaxf(0.2f, vlen(vsub(hi, lo)) * 0.5f / 0.87f);
+            S.floor_y = lo.y;
+        }
         snprintf(scene_desc, sizeof scene_desc, "item %s (model view: %s%s)", show.id, ids.n ? ids.v[0] : "nothing", ids.n > 1 ? ", ..." : "");
         list_free(&ids);
         return;
@@ -2790,6 +2818,372 @@ static void list_presets(Str *o, const char *filter) {
         sfree(&v); sfree(&need);
     }
     free(pc);
+}
+
+static int num3(const J *j, double lo, double hi);
+static void draw_text(uint32_t *px, int w, int h, int x, int y, const char *s, uint32_t col);
+/* ---------------------------------------------------- uv packing, extrusion */
+
+/* shelf packing, tallest first, into the smallest square sheet (multiple of 16) */
+static int pack_rects(int n, const int *w, const int *h, int *x, int *y, int fixed) {
+    int *ord = malloc(sizeof(int) * (n ? n : 1));
+    for (int i = 0; i < n; i++) ord[i] = i;
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && (h[ord[j]] > h[ord[j - 1]] || (h[ord[j]] == h[ord[j - 1]] && w[ord[j]] > w[ord[j - 1]])); j--) { int t = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = t; }
+    int sizes[] = {16, 32, 48, 64, 96, 128, 192, 256, 384, 512}, S = 0;
+    for (int si = 0; si < 10 && !S; si++) {
+        int s = fixed ? fixed : sizes[si], cx = 0, cy = 0, rowh = 0, ok = 1;
+        for (int k = 0; k < n && ok; k++) {
+            int i = ord[k];
+            if (w[i] > s) { ok = 0; break; }
+            if (cx + w[i] > s) { cx = 0; cy += rowh; rowh = 0; }
+            if (cy + h[i] > s) { ok = 0; break; }
+            x[i] = cx; y[i] = cy;
+            cx += w[i];
+            if (h[i] > rowh) rowh = h[i];
+        }
+        if (ok) S = s;
+        if (fixed) break;
+    }
+    free(ord);
+    return S;
+}
+
+static void face_size(int d, const float f[3], const float t[3], float *fw, float *fh) {
+    float sx = fabsf(t[0] - f[0]), sy = fabsf(t[1] - f[1]), sz = fabsf(t[2] - f[2]);
+    if (d == D_NORTH || d == D_SOUTH) { *fw = sx; *fh = sy; }
+    else if (d == D_EAST || d == D_WEST) { *fw = sz; *fh = sy; }
+    else { *fw = sx; *fh = sz; }
+}
+
+/* frame-0 texel of a texture at uv (0..16 units) */
+static uint32_t tex_at_uv(Tex *t, float u, float v) {
+    if (!t || !t->src || !t->px) return 0xff808080u;
+    int ox, oy;
+    frame_xy(t, 0, &ox, &oy);
+    int x = (int)floorf(u / 16 * t->fw), y = (int)floorf(v / 16 * t->fh);
+    x = x < 0 ? 0 : x >= t->fw ? t->fw - 1 : x;
+    y = y < 0 ? 0 : y >= t->fh ? t->fh - 1 : y;
+    return t->px[(size_t)(oy + y) * t->w + ox + x];
+}
+
+static int write_sheet(const char *texid, const uint32_t *px, int S, Str *log, char *err, size_t errn) {
+    RId tr;
+    char key[600];
+    if (rid_parse(texid, &tr, "block")) { snprintf(err, errn, "bad texture id %s", texid); return -1; }
+    rid_str(&tr, key, sizeof key);
+    Tex *t = tex_get(key);
+    if (tex_save(t, px, S, S, err, errn)) return -1;
+    sappend(log, "sheet %s %dx%d\n", key, S, S);
+    return 0;
+}
+
+/* model uvpack ID [TEXTURE] [--size N] [--map PATH] */
+static void model_uvpack(Reply *r, char **a, int n) {
+    char *sz = take_opt(a, &n, "--size"), *map = take_opt(a, &n, "--map");
+    if (n < 3 || n > 4) ERR("usage: model uvpack ID [TEXTURE] [--size N] [--map PATH]");
+    int fixed = 0;
+    if (sz && (parse_i(sz, &fixed) || fixed < 16 || fixed % 16 || fixed > 512)) ERR("--size: a multiple of 16 up to 512");
+    if (map && map[0] != '/') ERR("--map PATH must be absolute");
+    RId mr;
+    char mid[600], path[PATH_MAX], e[300], err[400];
+    if (rid_parse(a[2], &mr, "block")) ERR("bad model id %s", a[2]);
+    rid_str(&mr, mid, sizeof mid);
+    if (!res_find("models", &mr, ".json", path, sizeof path, NULL) || strncmp(path, S.project, strlen(S.project))) ERR("%s is not a project model", mid);
+    J *m = json_load(path, e, sizeof e);
+    if (!m) ERR("%s", e);
+    J *els = jget(m, "elements");
+    if (!els || els->t != J_ARR || !els->n) { json_free(m); ERR("%s has no elements of its own", mid); }
+    char texid[700];
+    if (n == 4) snprintf(texid, sizeof texid, "%s", a[3]);
+    else snprintf(texid, sizeof texid, "%s:%s_sheet", mr.ns, mr.path);
+    RModel rm;
+    resolve_model(mid, &rm, NULL);
+    /* every face with an area */
+    int cap = els->n * 6, nf = 0;
+    int *fe = malloc(sizeof(int) * cap), *fd = malloc(sizeof(int) * cap), *w = malloc(sizeof(int) * cap), *h = malloc(sizeof(int) * cap);
+    int *x = malloc(sizeof(int) * cap), *y = malloc(sizeof(int) * cap);
+    float *fwv = malloc(sizeof(float) * cap), *fhv = malloc(sizeof(float) * cap);
+    for (int i = 0; i < els->n; i++) {
+        J *el = els->items[i], *fs = jget(el, "faces"), *fr = jget(el, "from"), *to = jget(el, "to");
+        if (!fs || fs->t != J_OBJ || !num3(fr, -16, 32) || !num3(to, -16, 32)) continue;
+        float f3[3], t3[3];
+        for (int k = 0; k < 3; k++) { f3[k] = (float)jnum(fr->items[k], 0); t3[k] = (float)jnum(to->items[k], 0); }
+        for (int k = 0; k < fs->n; k++) {
+            int d = -1;
+            for (int q = 0; q < 6; q++) if (!strcmp(fs->keys[k], DIRN[q])) d = q;
+            if (d < 0) continue;
+            float fw, fh;
+            face_size(d, f3, t3, &fw, &fh);
+            if (fw < 1e-4f || fh < 1e-4f) continue;
+            fe[nf] = i; fd[nf] = d; fwv[nf] = fw; fhv[nf] = fh;
+            w[nf] = (int)ceilf(fw - 1e-4f); h[nf] = (int)ceilf(fh - 1e-4f);
+            nf++;
+        }
+    }
+    int S = pack_rects(nf, w, h, x, y, fixed);
+    if (!S) { rmodel_free(&rm); json_free(m); free(fe); free(fd); free(w); free(h); free(x); free(y); free(fwv); free(fhv); ERR("the faces do not fit in %d x %d", fixed ? fixed : 512, fixed ? fixed : 512); }
+    uint32_t *px = calloc((size_t)S * S, sizeof(uint32_t));
+    r->has_data = 1;
+    for (int q = 0; q < nf; q++) {
+        J *el = els->items[fe[q]], *f = jget(jget(el, "faces"), DIRN[fd[q]]);
+        float f3[3], t3[3], uv[4];
+        for (int k = 0; k < 3; k++) { f3[k] = (float)jnum(jget(el, "from")->items[k], 0); t3[k] = (float)jnum(jget(el, "to")->items[k], 0); }
+        J *ou = jget(f, "uv");
+        if (ou && ou->t == J_ARR && ou->n == 4) for (int k = 0; k < 4; k++) uv[k] = (float)jnum(ou->items[k], 0);
+        else default_uv(fd[q], f3, t3, uv);
+        int rot = (int)jnum(jget(f, "rotation"), 0);
+        const char *tid = face_ref(rm.textures, jstr(jget(f, "texture")));
+        Tex *ot = tid ? tex_get(tid) : NULL;
+        /* keep how the face looked: sample its old texture over the new region */
+        for (int j = 0; j < h[q]; j++)
+            for (int i = 0; i < w[q]; i++) {
+                float s = (i + 0.5f) / fwv[q], t = (j + 0.5f) / fhv[q], ss = s, tt = t;
+                if (s > 1 || t > 1) continue;
+                if (rot == 90) { ss = t; tt = 1 - s; }
+                else if (rot == 180) { ss = 1 - s; tt = 1 - t; }
+                else if (rot == 270) { ss = 1 - t; tt = s; }
+                px[(size_t)(y[q] + j) * S + x[q] + i] = tex_at_uv(ot, uv[0] + ss * (uv[2] - uv[0]), uv[1] + tt * (uv[3] - uv[1]));
+            }
+        J *nu = jnew(J_ARR);
+        float k16 = 16.0f / S;
+        float v4[4] = {x[q] * k16, y[q] * k16, (x[q] + fwv[q]) * k16, (y[q] + fhv[q]) * k16};
+        for (int k = 0; k < 4; k++) jpush(nu, jnew_num(roundf(v4[k] * 10000) / 10000));
+        jset(f, "uv", nu);
+        jdel(f, "rotation");
+        jset(f, "texture", jnew_str("#sheet"));
+        const char *nm = jstr(jget(el, "name"));
+        sappend(&r->data, "element %d%s%s%s %-5s  x %d y %d  %dx%d\n", fe[q], nm ? " (" : "", nm ? nm : "", nm ? ")" : "", DIRN[fd[q]], x[q], y[q], w[q], h[q]);
+    }
+    J *tx = jget(m, "textures");
+    if (!tx || tx->t != J_OBJ) { jset(m, "textures", jnew(J_OBJ)); tx = jget(m, "textures"); }
+    RId tr;
+    char tkey[600];
+    rid_parse(texid, &tr, "block");
+    rid_str(&tr, tkey, sizeof tkey);
+    jset(tx, "sheet", jnew_str(tkey));
+    if (!jget(tx, "particle")) jset(tx, "particle", jnew_str(tkey));
+    rmodel_free(&rm);
+    int rc = write_sheet(tkey, px, S, &r->data, err, sizeof err) || model_write(mid, m, err, sizeof err);
+    if (!rc && map) {
+        /* the layout at 8x: each face region outlined and numbered element.face */
+        int sc = 512 / S < 2 ? 2 : 512 / S, M = S * sc;
+        uint32_t *mp = malloc(sizeof(uint32_t) * (size_t)M * M);
+        for (int yy = 0; yy < M; yy++)
+            for (int xx = 0; xx < M; xx++) {
+                uint32_t c = px[(size_t)(yy / sc) * S + xx / sc];
+                mp[(size_t)yy * M + xx] = (c >> 24) ? (0xff000000u | (c & 0xffffff)) : (((xx / sc + yy / sc) & 1) ? 0xff2a2a2au : 0xff333333u);
+            }
+        for (int q = 0; q < nf; q++) {
+            int X0 = x[q] * sc, Y0 = y[q] * sc, X1 = (x[q] + w[q]) * sc - 1, Y1 = (y[q] + h[q]) * sc - 1;
+            for (int xx = X0; xx <= X1; xx++) { mp[(size_t)Y0 * M + xx] = 0xffffd040u; mp[(size_t)Y1 * M + xx] = 0xffffd040u; }
+            for (int yy = Y0; yy <= Y1; yy++) { mp[(size_t)yy * M + X0] = 0xffffd040u; mp[(size_t)yy * M + X1] = 0xffffd040u; }
+            char lb[32];
+            snprintf(lb, sizeof lb, "%d%c", fe[q], DIRN[fd[q]][0]);
+            if (X1 - X0 > 14 && Y1 - Y0 > FONT_H + 2) draw_text(mp, M, M, X0 + 2, Y0 + 2, lb, 0xffffff);
+        }
+        if (png_write(map, mp, M, M, 0)) sappend(&r->data, "cannot write %s\n", map);
+        else sappend(&r->data, "map %s (faces labelled element + d/u/n/s/w/e)\n", map);
+        free(mp);
+    }
+    free(px); free(fe); free(fd); free(w); free(h); free(x); free(y); free(fwv); free(fhv);
+    json_free(m);
+    if (rc) ERR("%s", err);
+    sappend(&r->line, "ok %s: %d faces packed into %s (%dx%d, 16 px per block); old looks kept", mid, nf, tkey, S, S);
+}
+
+/* model extrude ID SPRITE[:DEPTH] ... [--x0 X] [--sheet TEXTURE]: a 3D model from side-profile
+   sprites (16 tall, 16/32/48 wide): opaque pixels become boxes DEPTH px thick centred on
+   z 8, the south/north faces show the sprite itself, the edges go on a packed side sheet
+   in the colour of the edge pixels. Later layers sit over earlier ones. */
+static void model_extrude(Reply *r, char **a, int n) {
+    char *x0s = take_opt(a, &n, "--x0"), *sheet = take_opt(a, &n, "--sheet");
+    if (n < 4) ERR("usage: model extrude ID SPRITE[:DEPTH] [SPRITE2:DEPTH2 ...] [--x0 X] [--sheet TEXTURE]");
+    RId mr;
+    char mid[600], err[400];
+    if (rid_parse(a[2], &mr, "item")) ERR("bad model id %s", a[2]);
+    rid_str(&mr, mid, sizeof mid);
+    int nl = n - 3;
+    if (nl > 8) ERR("at most 8 layers");
+    Tex *lt[8];
+    float dep[8];
+    char lid[8][600];
+    int W = 0;
+    for (int i = 0; i < nl; i++) {
+        char b[700];
+        snprintf(b, sizeof b, "%s", a[3 + i]);
+        char *c = strrchr(b, ':');
+        dep[i] = 2;
+        if (c && strchr(c, '/') == NULL && c != strchr(b, ':')) { *c = 0; if (parse_f(c + 1, &dep[i]) || dep[i] <= 0 || dep[i] > 16) ERR("depth must be in 0..16 px"); }
+        else if (c && !strchr(c, '/')) { /* ns:name:depth with only one colon is ambiguous; NAME:DEPTH */
+            float d;
+            if (!parse_f(c + 1, &d)) { *c = 0; dep[i] = d; }
+        }
+        RId tr;
+        if (rid_parse(b, &tr, "item")) ERR("bad texture %s", b);
+        rid_str(&tr, lid[i], sizeof lid[i]);
+        lt[i] = tex_get(lid[i]);
+        if (!lt[i]->src) ERR("texture %s not found", lid[i]);
+        if (lt[i]->fh != 16 || lt[i]->fw % 16 || lt[i]->fw > 48) ERR("%s is %dx%d: profile sprites are 16 tall and 16, 32 or 48 wide", lid[i], lt[i]->fw, lt[i]->fh);
+        if (i && lt[i]->fw != W) ERR("all layers must be the same width");
+        W = lt[i]->fw;
+    }
+    float x0 = W == 16 ? 0 : W == 32 ? -8 : -16;
+    if (x0s && parse_f(x0s, &x0)) ERR("--x0 takes a number");
+    if (x0 < -16 || x0 + W > 32) ERR("the model must fit in -16..32 (x0 %g, width %d)", x0, W);
+#define OP(L, c, r_) ((c) >= 0 && (c) < W && (r_) >= 0 && (r_) < 16 && (lt[L]->px[(size_t)(r_) * lt[L]->w + (c)] >> 24) >= 128)
+    /* the depth range covering a cell from layers at or above L (the thickest wins) */
+    J *els = jnew(J_ARR);
+    enum { MAXB = 2048 };
+    typedef struct { int L, c0, c1, r0, r1; } Bx;
+    Bx *bx = malloc(sizeof(Bx) * MAXB);
+    int nb = 0;
+    for (int L = 0; L < nl; L++) {
+        unsigned char used[16][48] = {{0}};
+        for (int r0 = 0; r0 < 16; r0++)
+            for (int c0 = 0; c0 < W; c0++) {
+                if (!OP(L, c0, r0) || used[r0][c0]) continue;
+                int c1 = c0 + 1;
+                while (c1 < W && OP(L, c1, r0) && !used[r0][c1]) c1++;
+                int r1 = r0 + 1;
+                for (;; r1++) {
+                    if (r1 >= 16) break;
+                    int ok = 1;
+                    for (int c = c0; c < c1 && ok; c++) ok = OP(L, c, r1) && !used[r1][c];
+                    if (!ok) break;
+                }
+                for (int rr = r0; rr < r1; rr++) for (int c = c0; c < c1; c++) used[rr][c] = 1;
+                if (nb < MAXB) bx[nb++] = (Bx){L, c0, c1, r0, r1};
+            }
+    }
+    /* a side face is hidden where the neighbouring cell is solid in a layer at least as deep */
+#define COVER(L, c, r_) ({ int cv_ = 0; for (int k_ = 0; k_ < nl && !cv_; k_++) cv_ = OP(k_, c, r_) && dep[k_] >= dep[L]; cv_; })
+    int cap = nb * 4 + 1, nf = 0;
+    int *fb = malloc(sizeof(int) * cap), *fd = malloc(sizeof(int) * cap), *w = malloc(sizeof(int) * cap), *h = malloc(sizeof(int) * cap);
+    int *x = malloc(sizeof(int) * cap), *y = malloc(sizeof(int) * cap), *fa = malloc(sizeof(int) * cap), *fz = malloc(sizeof(int) * cap);
+    for (int i = 0; i < nb; i++) {
+        Bx *b = &bx[i];
+        int D = (int)ceilf(dep[b->L] - 1e-4f);
+        /* up/down: split into runs of exposed columns; east/west: runs of exposed rows */
+        for (int side = 0; side < 4; side++) {
+            int len = side < 2 ? b->c1 - b->c0 : b->r1 - b->r0;
+            for (int k = 0; k < len;) {
+                int exp_;
+                #define EXPOSED(kk) (side == 0 ? !COVER(b->L, b->c0 + (kk), b->r0 - 1) : side == 1 ? !COVER(b->L, b->c0 + (kk), b->r1) : \
+                                     side == 2 ? !COVER(b->L, b->c1, b->r0 + (kk)) : !COVER(b->L, b->c0 - 1, b->r0 + (kk)))
+                exp_ = EXPOSED(k);
+                if (!exp_) { k++; continue; }
+                int k1 = k + 1;
+                while (k1 < len && EXPOSED(k1)) k1++;
+                #undef EXPOSED
+                if (nf < cap) {
+                    fb[nf] = i; fd[nf] = side == 0 ? D_UP : side == 1 ? D_DOWN : side == 2 ? D_EAST : D_WEST;
+                    fa[nf] = k; fz[nf] = k1;
+                    w[nf] = side < 2 ? k1 - k : D;
+                    h[nf] = side < 2 ? D : k1 - k;
+                    nf++;
+                }
+                k = k1;
+            }
+        }
+    }
+    int SZ = nf ? pack_rects(nf, w, h, x, y, 0) : 16;
+    if (!SZ) { free(bx); free(fb); free(fd); free(w); free(h); free(x); free(y); free(fa); free(fz); json_free(els); ERR("too many edge faces to pack"); }
+    uint32_t *px = calloc((size_t)SZ * SZ, sizeof(uint32_t));
+    /* one element per box, plus one per exposed side run (boxes of the same size cannot
+       carry partial faces, so side runs become their own thin elements' faces) */
+    for (int i = 0; i < nb; i++) {
+        Bx *b = &bx[i];
+        float z0 = 8 - dep[b->L] / 2, z1 = 8 + dep[b->L] / 2;
+        J *el = jnew(J_OBJ), *fr = jnew(J_ARR), *to = jnew(J_ARR), *fs = jnew(J_OBJ);
+        jpush(fr, jnew_num(x0 + b->c0)); jpush(fr, jnew_num(16 - b->r1)); jpush(fr, jnew_num(z0));
+        jpush(to, jnew_num(x0 + b->c1)); jpush(to, jnew_num(16 - b->r0)); jpush(to, jnew_num(z1));
+        jset(el, "from", fr); jset(el, "to", to);
+        float ku = 16.0f / W;
+        char slot[16];
+        snprintf(slot, sizeof slot, "#layer%d", b->L);
+        J *s1 = jnew(J_OBJ), *u1 = jnew(J_ARR), *s2 = jnew(J_OBJ), *u2 = jnew(J_ARR);
+        jpush(u1, jnew_num(b->c0 * ku)); jpush(u1, jnew_num(b->r0)); jpush(u1, jnew_num(b->c1 * ku)); jpush(u1, jnew_num(b->r1));
+        jpush(u2, jnew_num(b->c1 * ku)); jpush(u2, jnew_num(b->r0)); jpush(u2, jnew_num(b->c0 * ku)); jpush(u2, jnew_num(b->r1));
+        jset(s1, "uv", u1); jset(s1, "texture", jnew_str(slot));
+        jset(s2, "uv", u2); jset(s2, "texture", jnew_str(slot));
+        jset(fs, "south", s1); jset(fs, "north", s2);
+        jset(el, "faces", fs);
+        char nm[64];
+        snprintf(nm, sizeof nm, "L%d x%d-%d y%d-%d", b->L, b->c0, b->c1, b->r0, b->r1);
+        jset(el, "name", jnew_str(nm));
+        jpush(els, el);
+    }
+    float k16 = 16.0f / SZ;
+    for (int q = 0; q < nf; q++) {
+        Bx *b = &bx[fb[q]];
+        float z0 = 8 - dep[b->L] / 2, z1 = 8 + dep[b->L] / 2;
+        int d = fd[q];
+        /* the side run as a zero-thickness face element on the box's surface */
+        float f3[3], t3[3];
+        if (d == D_UP || d == D_DOWN) {
+            float yy = d == D_UP ? 16 - b->r0 : 16 - b->r1;
+            f3[0] = x0 + b->c0 + fa[q]; t3[0] = x0 + b->c0 + fz[q]; f3[1] = t3[1] = yy; f3[2] = z0; t3[2] = z1;
+        } else {
+            float xx = d == D_EAST ? x0 + b->c1 : x0 + b->c0;
+            f3[0] = t3[0] = xx; f3[1] = 16 - (b->r0 + fz[q]); t3[1] = 16 - (b->r0 + fa[q]); f3[2] = z0; t3[2] = z1;
+        }
+        /* paint: the edge pixel's colour along the run */
+        int D = (int)ceilf(dep[b->L] - 1e-4f);
+        for (int j = 0; j < h[q]; j++)
+            for (int i = 0; i < w[q]; i++) {
+                int c, rr;
+                if (d == D_UP) { c = b->c0 + fa[q] + i; rr = b->r0; }
+                else if (d == D_DOWN) { c = b->c0 + fa[q] + i; rr = b->r1 - 1; }
+                else if (d == D_EAST) { c = b->c1 - 1; rr = b->r0 + fa[q] + j; }
+                else { c = b->c0; rr = b->r0 + fa[q] + j; }
+                (void)D;
+                px[(size_t)(y[q] + j) * SZ + x[q] + i] = lt[b->L]->px[(size_t)rr * lt[b->L]->w + c] | 0xff000000u;
+            }
+        J *el = jnew(J_OBJ), *fr = jnew(J_ARR), *to = jnew(J_ARR), *fs = jnew(J_OBJ), *fc = jnew(J_OBJ), *uv = jnew(J_ARR);
+        for (int k = 0; k < 3; k++) { jpush(fr, jnew_num(f3[k])); jpush(to, jnew_num(t3[k])); }
+        jset(el, "from", fr); jset(el, "to", to);
+        float fw = (float)w[q], fh = (float)h[q];
+        if (d == D_UP || d == D_DOWN) fh = dep[b->L]; else fw = dep[b->L];
+        float v4[4] = {x[q] * k16, y[q] * k16, (x[q] + fw) * k16, (y[q] + fh) * k16};
+        for (int k = 0; k < 4; k++) jpush(uv, jnew_num(roundf(v4[k] * 10000) / 10000));
+        jset(fc, "uv", uv);
+        jset(fc, "texture", jnew_str("#sides"));
+        jset(fs, DIRN[d], fc);
+        jset(el, "faces", fs);
+        char nm[64];
+        snprintf(nm, sizeof nm, "L%d %s edge", b->L, DIRN[d]);
+        jset(el, "name", jnew_str(nm));
+        jpush(els, el);
+    }
+#undef COVER
+#undef OP
+    char sid[700];
+    if (sheet) snprintf(sid, sizeof sid, "%s", sheet);
+    else snprintf(sid, sizeof sid, "%s:%s_sides", mr.ns, mr.path);
+    RId sr;
+    char skey[600];
+    if (rid_parse(sid, &sr, "item")) { free(px); json_free(els); ERR("bad texture %s", sid); }
+    rid_str(&sr, skey, sizeof skey);
+    r->has_data = 1;
+    J *m = jnew(J_OBJ), *tx = jnew(J_OBJ);
+    for (int i = 0; i < nl; i++) { char k[16]; snprintf(k, sizeof k, "layer%d", i); jset(tx, k, jnew_str(lid[i])); }
+    jset(tx, "sides", jnew_str(skey));
+    jset(tx, "particle", jnew_str(lid[0]));
+    jset(m, "textures", tx);
+    jset(m, "elements", els);
+    /* keep a display the model already had */
+    char op[PATH_MAX], e[200];
+    J *old = res_find("models", &mr, ".json", op, sizeof op, NULL) && !strncmp(op, S.project, strlen(S.project)) ? json_load(op, e, sizeof e) : NULL;
+    if (jget(old, "display")) jset(m, "display", jclone(jget(old, "display")));
+    json_free(old);
+    int rc = write_sheet(skey, px, SZ, &r->data, err, sizeof err) || model_write(mid, m, err, sizeof err);
+    int ne = jget(m, "elements")->n;
+    json_free(m);
+    free(px); free(bx); free(fb); free(fd); free(w); free(h); free(x); free(y); free(fa); free(fz);
+    if (rc) ERR("%s", err);
+    sappend(&r->data, "%d boxes, %d edge faces; south/north faces show the sprites, edges are on %s in the edge pixels' colours (paint it to add detail)\n", nb, nf, skey);
+    sappend(&r->line, "ok %s: %d elements from %d layer%s, %g..%g x, 16 tall", mid, ne, nl, nl == 1 ? "" : "s", x0, x0 + W);
 }
 
 static void cmd_model(Reply *r, char **a, int n, const char *payload, size_t plen) {
@@ -3974,11 +4368,14 @@ static int style_line(Str *o, Tex *t, int verbose) {
     if (!s.ok) { sappend(o, "%-36s  (mostly transparent, skipped)\n", t->id); return 0; }
     int hl[NMET];
     int f = style_flags(&s, hl);
-    int res_off = t->fw != 16 || t->fh != 16;
+    /* a 3D item model may pack its small faces into a larger sheet (texel size is checked
+       per face by the density lint); blocks keep 16x16 */
+    int sheet = strstr(t->id, ":item/") != NULL;
+    int res_off = sheet ? (t->fw % 16 || t->fh % 16) : (t->fw != 16 || t->fh != 16);
     sappend(o, "%-36s %s  %dpx  colours %d  steps %.2f  same %.2f  speckle %.2f  contrast %.1f%s\n", t->id,
             f + res_off == 0 ? "ok       " : f + res_off == 1 ? "check    " : "off-style", t->fw, (int)s.m[M_COLOURS], s.m[M_STEPS],
             s.m[M_SAME], s.m[M_SPECKLE], s.m[M_CONTRAST], t->src == 2 ? "  (vanilla)" : "");
-    if (res_off) sappend(o, "    resolution %dx%d: block textures are 16x16 (texture resize ID 16 16)\n", t->fw, t->fh);
+    if (res_off) sappend(o, sheet ? "    resolution %dx%d: item model sheets are multiples of 16\n" : "    resolution %dx%d: block textures are 16x16 (texture resize ID 16 16)\n", t->fw, t->fh);
     for (int m = 0; m < NMET; m++)
         if (hl[m])
             sappend(o, "    %s %s (vanilla p5..p95 %.3g..%.3g, median %.3g): %s\n", MET_NAME[m], hl[m] > 0 ? "high" : "low", VB.p5[m],
@@ -5824,6 +6221,8 @@ static void draw_slot(uint32_t *px, int w, int h, int x0, int y0, int s) {
 }
 
 /* one context at w x h into px (fully drawn: scene, item, HUD) */
+static int item_orbit;            /* render item --angle: look from another side */
+static float item_oyaw, item_oelev;
 static void render_item_ctx(uint32_t *px, int w, int h, int cx, int hud) {
     show.ictx = cx;
     if (cx == CX_GUI) {
@@ -5853,6 +6252,12 @@ static void render_item_ctx(uint32_t *px, int w, int h, int cx, int hud) {
     Camera pc = S.cam;
     uint32_t pbg = S.bg;
     S.cam = item_cam;
+    if (item_orbit && cx != CX_FPR && cx != CX_FPL) {
+        float d = vlen(vsub(item_cam.pos, S.target));
+        V3 dir = v3(-sinf(rad(item_oyaw)) * cosf(rad(item_oelev)), sinf(rad(item_oelev)), cosf(rad(item_oyaw)) * cosf(rad(item_oelev)));
+        S.cam.pos = vadd(S.target, vscale(dir, d));
+        cam_lookat(&S.cam, S.target);
+    }
     S.bg = 0xb3cfff;
     uint32_t ptint = S.tint;
     S.tint = 0x91bd59; /* plains grass, like a superflat world */
@@ -5900,11 +6305,16 @@ static void render_item_ctx(uint32_t *px, int w, int h, int cx, int hud) {
 }
 
 static void render_item(Reply *r, char **a, int n) {
-    /* render item PATH NAME [--contexts a,b|all] [--size WxH] [--no-hud] */
-    char *cs = take_opt(a, &n, "--contexts"), *sz = take_opt(a, &n, "--size");
+    /* render item PATH NAME[,NAME...] [--contexts a,b|all] [--size WxH] [--no-hud] [--angle YAW,ELEV] */
+    char *cs = take_opt(a, &n, "--contexts"), *sz = take_opt(a, &n, "--size"), *ang = take_opt(a, &n, "--angle");
     int nohud = take_flag(a, &n, "--no-hud");
     if (!cs) cs = take_opt(a, &n, "--context");
-    if (n != 4 || a[2][0] != '/') ERR("usage: render item PATH NAME [--contexts all|C1,C2,...] [--size WxH] [--no-hud]");
+    if (n != 4 || a[2][0] != '/') ERR("usage: render item PATH NAME[,NAME...] [--contexts all|C1,C2,...] [--size WxH] [--no-hud] [--angle YAW,ELEV]");
+    item_orbit = 0;
+    if (ang) {
+        if (sscanf(ang, "%f,%f", &item_oyaw, &item_oelev) != 2) ERR("--angle YAW,ELEV (degrees; YAW 0 = from the south, as camera orbit)");
+        item_orbit = 1;
+    }
     int list[NCX], nl = 0;
     if (!cs || !strcmp(cs, "all")) {
         static const int ALL[] = {CX_FPR, CX_FPL, CX_TPR, CX_TPL, CX_GUI, CX_GROUND, CX_FIXED, CX_HEAD};
@@ -5918,37 +6328,55 @@ static void render_item(Reply *r, char **a, int n) {
             if (nl < NCX) list[nl++] = c;
         }
     }
-    int w = nl == 1 ? 854 : 640, h = nl == 1 ? 480 : 360;
+    char names[32][600];
+    int nn = 0;
+    {
+        char b[4096];
+        snprintf(b, sizeof b, "%s", a[3]);
+        for (char *t = strtok(b, ","); t && nn < 32; t = strtok(NULL, ",")) {
+            RId rid;
+            if (rid_parse(t, &rid, NULL)) ERR("bad item id %s", t);
+            rid_str(&rid, names[nn++], sizeof names[0]);
+        }
+    }
+    if (!nn) ERR("no item");
+    int cells = nl * nn;
+    int w = cells == 1 ? 854 : 640, h = cells == 1 ? 480 : 360;
     if (sz && (sscanf(sz, "%dx%d", &w, &h) != 2 || w < 64 || h < 64 || w > 4096 || h > 4096)) ERR("--size WxH (64..4096)");
-    RId rid;
-    if (rid_parse(a[3], &rid, NULL)) ERR("bad item id %s", a[3]);
     __typeof__(show) prev = show;
     Camera pcam = S.cam;
     show.kind = SHOW_ITEM;
-    rid_str(&rid, show.id, sizeof show.id);
     show.nprops = 0;
-    int cols = nl < 4 ? nl : 4, rows = (nl + cols - 1) / cols, lab = nl == 1 ? 0 : FONT_H + 6;
+    /* one item: up to 4 contexts per row; several: a row per item, a column per context */
+    int cols = nn == 1 ? (nl < 4 ? nl : 4) : nl, rows = nn == 1 ? (nl + cols - 1) / cols : nn, lab = cells == 1 ? 0 : FONT_H + 6;
+    if ((long long)cols * w * rows * (h + lab) > 64LL * 1024 * 1024) { show = prev; ERR("sheet too large: fewer items/contexts or a smaller --size"); }
     Sheet sh;
     if (sheet_new(&sh, cols * w, rows * (h + lab))) { show = prev; ERR("out of memory"); }
     uint32_t *cell = malloc(sizeof(uint32_t) * (size_t)w * h);
     r->has_data = 1;
-    for (int i = 0; i < nl; i++) {
-        render_item_ctx(cell, w, h, list[i], !nohud);
-        int x = (i % cols) * w, y = (i / cols) * (h + lab);
-        sheet_blit(&sh, cell, w, h, x, y);
-        if (lab) draw_text(sh.px, sh.w, sh.h, x + 4, y + h + 3, CTXN[list[i]], 0xd8d8d8);
-        show.ictx = list[i];
-        scene_rebuild();
-        sappend(&r->data, "%s: %s%s%s\n", CTXN[list[i]], scene_desc, scene_note.len ? "; note: " : "", scene_note.len ? scene_note.buf : "");
+    for (int k = 0; k < nn; k++) {
+        snprintf(show.id, sizeof show.id, "%s", names[k]);
+        for (int i = 0; i < nl; i++) {
+            render_item_ctx(cell, w, h, list[i], !nohud);
+            int idx = k * nl + i, x = (idx % cols) * w, y = (idx / cols) * (h + lab);
+            sheet_blit(&sh, cell, w, h, x, y);
+            char lb[700];
+            snprintf(lb, sizeof lb, nn > 1 ? "%s  %s" : "%.0s%s", names[k], CTXN[list[i]]);
+            if (lab) draw_text(sh.px, sh.w, sh.h, x + 4, y + h + 3, lb, 0xd8d8d8);
+            show.ictx = list[i];
+            scene_rebuild();
+            sappend(&r->data, "%s: %s%s%s\n", CTXN[list[i]], scene_desc, scene_note.len ? "; note: " : "", scene_note.len ? scene_note.buf : "");
+        }
     }
     free(cell);
+    item_orbit = 0;
     show = prev;
     S.cam = pcam;
     scene_rebuild();
     int rc = png_write(a[2], sh.px, sh.w, sh.h, 0);
     free(sh.px);
     if (rc) ERR("cannot write %s", a[2]);
-    sappend(&r->line, "ok %s: %d view%s of %s (%dx%d)", a[2], nl, nl == 1 ? "" : "s", show.id[0] ? a[3] : a[3], sh.w, sh.h);
+    sappend(&r->line, "ok %s: %d view%s of %s (%dx%d)", a[2], cells, cells == 1 ? "" : "s", nn == 1 ? names[0] : "several items", sh.w, sh.h);
 }
 
 static void state_report(Reply *r) {
@@ -5985,6 +6413,7 @@ static void cmd_render(Reply *r, char **a, int n) {
     target_free(&t);
     if (rc) ERR("cannot write %s: %s", a[1], strerror(errno));
     sappend(&r->line, "ok %s %dx%d tick %.1f", a[1], w, h, tick);
+    if (!nquad) sappend(&r->line, "; nothing drawn%s%s", scene_note.len ? ": " : "", scene_note.len ? scene_note.buf : "");
 }
 
 
@@ -6019,6 +6448,8 @@ static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
         cmd_texture_v3(r, a, n);
     else if (!strcmp(c, "texture")) cmd_texture(r, a, n, payload, plen);
     else if (!strcmp(c, "pixel")) cmd_pixel(r, a, n);
+    else if (!strcmp(c, "model") && n >= 2 && !strcmp(a[1], "uvpack")) model_uvpack(r, a, n);
+    else if (!strcmp(c, "model") && n >= 2 && !strcmp(a[1], "extrude")) model_extrude(r, a, n);
     else if (!strcmp(c, "model")) cmd_model(r, a, n, payload, plen);
     else if (!strcmp(c, "scene")) cmd_scene(r, a, n, payload, plen);
     else if (!strcmp(c, "light")) cmd_light(r, a, n);
@@ -6472,7 +6903,7 @@ static int abs_arg(char *out, size_t n, const char *arg) {
 }
 
 static int opt_has_value(const char *o) {
-    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--context", "--contexts", "--size", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", "--display", "--flat", "--model", "--item", "--item-model", NULL};
+    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--context", "--contexts", "--size", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", "--display", "--flat", "--model", "--item", "--item-model", "--x0", "--sheet", NULL};
     for (int k = 0; v[k]; k++) if (!strcmp(o, v[k])) return 1;
     return 0;
 }
@@ -6762,11 +7193,14 @@ static void usage(FILE *f) {
         "      to 80; scale to 4). The game mirrors lefthand slots (translation x, rotation y, z\n"
         "      negated), so an item that must point forward in both hands needs its own values\n"
         "  item get ID                       per context: models drawn, display values, gui_light\n"
-        "  render item PATH NAME [--contexts all|C,...] [--size WxH] [--no-hud]   the item where\n"
+        "  render item PATH NAME[,NAME...] [--contexts all|C,...] [--size WxH] [--no-hud] [--angle YAW,ELEV]\n"
+        "      the item where\n"
         "      players see it: first person with the hotbar, third person on a player, inventory\n"
         "      slots (x1 x2 x4 x10), on the ground, in a frame, on the head. Checked against the\n"
         "      26.3 game: first person, inventory, frame, ground and third person match it\n"
-        "      (first person uses the hand fov 70 whatever the player's fov setting)\n"
+        "      (first person uses the hand fov 70 whatever the player's fov setting). Several items:\n"
+        "      a row each (compare yours with vanilla ones). --angle views the non-first-person\n"
+        "      contexts from another side (90,10: third person from the player's right)\n"
         "\n"
         "Style (cube style: how vanilla textures look, as rules and numbers):\n"
         "  lint [--all]                      texel density of every face + texture style, for\n"
@@ -6796,6 +7230,16 @@ static void usage(FILE *f) {
         "  model set ID < model.json         any custom model (elements, rotations, uv, tintindex)\n"
         "  model texture ID VAR=TEX ...      set/replace texture variables (VAR= removes)\n"
         "  model delete ID                   remove the project file (vanilla shows again)\n"
+        "  model uvpack ID [TEXTURE] [--size N] [--map PATH]   give every face of the model its\n"
+        "      own region of one sheet (default NS:PATH_sheet) at 16 px per block, keeping how each\n"
+        "      face looked; lists each face's region (x y w h) to paint by script; --map writes the\n"
+        "      layout enlarged, faces labelled element number + d/u/n/s/w/e\n"
+        "  model extrude ID SPRITE[:DEPTH] [SPRITE2:DEPTH2 ...] [--x0 X] [--sheet TEXTURE]   a 3D\n"
+        "      model from side-profile sprites (16 tall; 16, 32 or 48 wide, x0 0/-8/-16): opaque\n"
+        "      pixels become boxes DEPTH px thick (default 2) centred on z 8, facing south; the\n"
+        "      south/north faces show the sprite, edges go on a packed sheet (NS:PATH_sides) in the\n"
+        "      edge pixels' colours, ready to paint. Thicker layers (a cylinder, a magazine) go on\n"
+        "      their own sprite. Matches the item's icon exactly; the gun presets expect this pose\n"
         "\n"
         "Textures (COLOR: #rrggbb, #rrggbbaa, '.' = transparent):\n"
         "  texture list [FILTER] | texture info ID\n"
