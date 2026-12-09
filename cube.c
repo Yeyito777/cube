@@ -6561,8 +6561,513 @@ static void cmd_zfight(Reply *r, char **a, int n) {
     if (np) sappend(&r->line, "%s", ZF_FIX);
 }
 
+/* ------------------------------------------ hitboxes vs models (check --shapes, shapes) */
+
+/* The game knows the shapes, cube knows the models. A mod dumps every block state's collision
+   shape (what a player bumps into) and outline shape (the selection box) as boxes in pixels, one
+   JSON line per state: {"block":"ns:id","state":"k=v,...","collision":[[x0,y0,z0,x1,y1,z1],...],
+   "outline":[...],"render":"model|invisible","walk_through":false}; an optional line
+   {"walk_through_tag":"ns:tag"} names the tag that marks blocks meant to be passable. cube builds
+   each state's model and compares the two on a 1 px voxel grid (px -16..32 on each axis). */
+typedef struct { char *block, *state; float *col, *out; int ncol, nout, walk, solid, invisible, idx; } HbState;
+static HbState *hb;
+static int nhb;
+static char hb_file[PATH_MAX], hb_tag[200], hb_stag[200];
+static long long hb_mt;
+static int hb_k = 4; /* walk into: parts at least this many px thick (shapes --thick N) */
+
+static int hb_cmp(const void *x, const void *y) {
+    const HbState *a = x, *b = y;
+    int c = strcmp(a->block, b->block);
+    return c ? c : a->idx - b->idx;
+}
+
+static float *hb_boxes(const J *a, int *n) {
+    *n = 0;
+    if (!a || a->t != J_ARR || !a->n) return NULL;
+    float *v = malloc(sizeof(float) * 6 * (size_t)a->n);
+    for (int i = 0; i < a->n; i++) {
+        J *b = a->items[i];
+        if (!b || b->t != J_ARR || b->n != 6) continue;
+        for (int k = 0; k < 6; k++) v[*n * 6 + k] = (float)jnum(jat(b, k), 0);
+        (*n)++;
+    }
+    return v;
+}
+
+static void hb_free(void) {
+    for (int i = 0; i < nhb; i++) { free(hb[i].block); free(hb[i].state); free(hb[i].col); free(hb[i].out); }
+    free(hb);
+    hb = NULL;
+    nhb = 0;
+    hb_file[0] = hb_tag[0] = hb_stag[0] = 0;
+}
+
+static int hb_load(const char *path, char *err, size_t errn) {
+    struct stat st;
+    if (stat(path, &st)) { snprintf(err, errn, "cannot read %s", path); return -1; }
+    if (!strcmp(path, hb_file) && (long long)st.st_mtime == hb_mt && nhb) return 0;
+    size_t len;
+    char *d = read_file(path, &len);
+    if (!d) { snprintf(err, errn, "cannot read %s", path); return -1; }
+    hb_free();
+    int cap = 0, line = 0;
+    for (char *s = d, *e; s < d + len; s = e + 1) {
+        e = memchr(s, '\n', (size_t)(d + len - s));
+        if (!e) e = d + len;
+        line++;
+        if (e == s) continue;
+        char je[200];
+        J *j = json_parse(s, (size_t)(e - s), je, sizeof je);
+        if (!j) { snprintf(err, errn, "%s line %d: %s", path, line, je); free(d); hb_free(); return -1; }
+        if (jstr(jget(j, "walk_through_tag")) || jstr(jget(j, "solid_by_design_tag"))) {
+            if (jstr(jget(j, "walk_through_tag"))) snprintf(hb_tag, sizeof hb_tag, "%s", jstr(jget(j, "walk_through_tag")));
+            if (jstr(jget(j, "solid_by_design_tag"))) snprintf(hb_stag, sizeof hb_stag, "%s", jstr(jget(j, "solid_by_design_tag")));
+        } else if (jstr(jget(j, "block"))) {
+            if (nhb == cap) { cap = cap ? cap * 2 : 4096; hb = realloc(hb, sizeof(HbState) * (size_t)cap); }
+            HbState *h = &hb[nhb];
+            memset(h, 0, sizeof *h);
+            const char *b = jstr(jget(j, "block"));
+            h->block = strdup(strchr(b, ':') ? b : "minecraft:");
+            if (!strchr(b, ':')) { free(h->block); h->block = malloc(strlen(b) + 11); sprintf(h->block, "minecraft:%s", b); }
+            h->state = strdup(jstr(jget(j, "state")) ? jstr(jget(j, "state")) : "");
+            h->col = hb_boxes(jget(j, "collision"), &h->ncol);
+            h->out = hb_boxes(jget(j, "outline"), &h->nout);
+            h->walk = jbool(jget(j, "walk_through"), 0);
+            h->solid = jbool(jget(j, "solid_by_design"), 0);
+            h->invisible = jstr(jget(j, "render")) && !strcmp(jstr(jget(j, "render")), "invisible");
+            h->idx = nhb++;
+        }
+        json_free(j);
+    }
+    free(d);
+    if (!nhb) { snprintf(err, errn, "%s has no block states", path); return -1; }
+    qsort(hb, (size_t)nhb, sizeof *hb, hb_cmp);
+    snprintf(hb_file, sizeof hb_file, "%s", path);
+    hb_mt = (long long)st.st_mtime;
+    return 0;
+}
+
+/* first state of a block in the sorted table, or -1 */
+static int hb_find(const char *block) {
+    int lo = 0, hi = nhb;
+    while (lo < hi) { int m = (lo + hi) / 2; if (strcmp(hb[m].block, block) < 0) lo = m + 1; else hi = m; }
+    return lo < nhb && !strcmp(hb[lo].block, block) ? lo : -1;
+}
+
+#define HG 48 /* grid cells per axis */
+#define HO 16 /* cell i covers px i-HO .. i-HO+1 */
+#define HN (HG * HG * HG)
+#define HI(x, y, z) (((x) * HG + (y)) * HG + (z))
+static unsigned char hg_solid[HN], hg_drawn[HN], hg_bounds[HN], hg_col[HN], hg_out[HN], hg_t1[HN], hg_t2[HN];
+static int hg_sum[(HG + 1) * (HG + 1) * (HG + 1)];
+
+static void hg_box(unsigned char *g, const float *b, float grow) {
+    int lo[3], hi[3];
+    for (int k = 0; k < 3; k++) {
+        lo[k] = (int)floorf(b[k] - grow + HO - 1); hi[k] = (int)ceilf(b[k + 3] + grow + HO);
+        if (lo[k] < 0) lo[k] = 0;
+        if (hi[k] > HG - 1) hi[k] = HG - 1;
+    }
+    for (int x = lo[0]; x <= hi[0]; x++) {
+        float cx = x - HO + 0.5f;
+        if (cx <= b[0] - grow + 1e-3f || cx >= b[3] + grow - 1e-3f) continue;
+        for (int y = lo[1]; y <= hi[1]; y++) {
+            float cy = y - HO + 0.5f;
+            if (cy <= b[1] - grow + 1e-3f || cy >= b[4] + grow - 1e-3f) continue;
+            for (int z = lo[2]; z <= hi[2]; z++) {
+                float cz = z - HO + 0.5f;
+                if (cz > b[2] - grow + 1e-3f && cz < b[5] + grow - 1e-3f) g[HI(x, y, z)] = 1;
+            }
+        }
+    }
+}
+
+static void hg_dilate(const unsigned char *src, unsigned char *dst) {
+    memset(dst, 0, HN);
+    for (int x = 0; x < HG; x++)
+        for (int y = 0; y < HG; y++)
+            for (int z = 0; z < HG; z++) {
+                if (!src[HI(x, y, z)]) continue;
+                for (int i = x > 0 ? x - 1 : 0; i <= x + 1 && i < HG; i++)
+                    for (int j = y > 0 ? y - 1 : 0; j <= y + 1 && j < HG; j++)
+                        for (int k = z > 0 ? z - 1 : 0; k <= z + 1 && k < HG; k++) dst[HI(i, j, k)] = 1;
+            }
+}
+
+/* clear mask under the highest drawn cell of each column */
+static void hg_unshadow(unsigned char *m) {
+    for (int x = 0; x < HG; x++)
+        for (int z = 0; z < HG; z++) {
+            int top = -1;
+            for (int y = HG - 1; y >= 0 && top < 0; y--) if (hg_drawn[HI(x, y, z)]) top = y;
+            for (int y = 0; y < top; y++) m[HI(x, y, z)] = 0;
+        }
+}
+
+/* the part of mask thick enough to hold a k x k x k cube: its volume and bounds (px), and the mask's volume */
+typedef struct { int vol, all; float lo[3], hi[3]; } HbPart;
+static HbPart hg_thick(const unsigned char *m, int k, int ylo, int yhi) {
+    HbPart r = {0, 0, {0}, {0}};
+    int lo[3] = {HG, HG, HG}, hi[3] = {-1, -1, -1};
+    for (int x = 0; x < HG; x++)
+        for (int y = ylo; y < yhi; y++)
+            for (int z = 0; z < HG; z++)
+                if (m[HI(x, y, z)]) {
+                    r.all++;
+                    int v[3] = {x, y, z};
+                    for (int c = 0; c < 3; c++) { if (v[c] < lo[c]) lo[c] = v[c]; if (v[c] > hi[c]) hi[c] = v[c]; }
+                }
+    if (r.all < k * k * k) return r;
+#define HS(x, y, z) hg_sum[((x) * (HG + 1) + (y)) * (HG + 1) + (z)]
+    for (int x = lo[0]; x <= hi[0] + 1; x++)
+        for (int y = lo[1]; y <= hi[1] + 1; y++)
+            for (int z = lo[2]; z <= hi[2] + 1; z++) {
+                if (x == lo[0] || y == lo[1] || z == lo[2]) { HS(x, y, z) = 0; continue; }
+                int in = y - 1 >= ylo && y - 1 < yhi && m[HI(x - 1, y - 1, z - 1)];
+                HS(x, y, z) = in + HS(x - 1, y, z) + HS(x, y - 1, z) + HS(x, y, z - 1) - HS(x - 1, y - 1, z) - HS(x - 1, y, z - 1) - HS(x, y - 1, z - 1) + HS(x - 1, y - 1, z - 1);
+            }
+    static unsigned char mark[HN];
+    memset(mark, 0, sizeof mark);
+    int tlo[3] = {HG, HG, HG}, thi[3] = {-1, -1, -1};
+    for (int x = lo[0]; x + k - 1 <= hi[0]; x++)
+        for (int y = lo[1]; y + k - 1 <= hi[1]; y++)
+            for (int z = lo[2]; z + k - 1 <= hi[2]; z++) {
+                int X = x + k, Y = y + k, Z = z + k;
+                int s = HS(X, Y, Z) - HS(x, Y, Z) - HS(X, y, Z) - HS(X, Y, z) + HS(x, y, Z) + HS(x, Y, z) + HS(X, y, z) - HS(x, y, z);
+                if (s != k * k * k) continue;
+                for (int i = x; i < X; i++)
+                    for (int j = y; j < Y; j++)
+                        for (int q = z; q < Z; q++)
+                            if (!mark[HI(i, j, q)]) { mark[HI(i, j, q)] = 1; r.vol++; }
+                int v[3] = {x, y, z};
+                for (int c = 0; c < 3; c++) { if (v[c] < tlo[c]) tlo[c] = v[c]; if (v[c] + k - 1 > thi[c]) thi[c] = v[c] + k - 1; }
+            }
+#undef HS
+    for (int c = 0; c < 3; c++) if (r.vol) { r.lo[c] = (float)(tlo[c] - HO); r.hi[c] = (float)(thi[c] + 1 - HO); }
+    return r;
+}
+
+/* the state's model, built into the grids: solid (inside an element), drawn (within half a pixel
+   of an element: planes count), bounds (inside an element's axis-aligned bounds) */
+static int hg_model(int q0, int q1) {
+    memset(hg_solid, 0, HN);
+    memset(hg_drawn, 0, HN);
+    memset(hg_bounds, 0, HN);
+    int nel = 0;
+    float mlo[3] = {1e9f, 1e9f, 1e9f}, mhi[3] = {-1e9f, -1e9f, -1e9f};
+    for (int i = q0; i < q1;) {
+        int j = i;
+        while (j < q1 && quads[j].part == quads[i].part && quads[j].model == quads[i].model && quads[j].elem == quads[i].elem) j++;
+        /* the element's own frame from its first face; every face of it shares that frame */
+        V3 o = vscale(vadd(quads[i].p[0], v3(0.5f, 0.5f, 0.5f)), 16);
+        V3 a = vsub(quads[i].p[1], quads[i].p[0]), b = vsub(quads[i].p[3], quads[i].p[0]);
+        if (vlen(a) < 1e-6f || vlen(b) < 1e-6f) { i = j; continue; }
+        V3 ax[3] = {vnorm(a), vnorm(b), vnorm(vcross(a, b))};
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, wlo[3] = {1e9f, 1e9f, 1e9f}, whi[3] = {-1e9f, -1e9f, -1e9f};
+        for (int q = i; q < j; q++)
+            for (int c = 0; c < 4; c++) {
+                V3 p = vscale(vadd(quads[q].p[c], v3(0.5f, 0.5f, 0.5f)), 16);
+                float w[3] = {p.x, p.y, p.z};
+                for (int k = 0; k < 3; k++) {
+                    float s = dot(vsub(p, o), ax[k]);
+                    if (s < lo[k]) lo[k] = s;
+                    if (s > hi[k]) hi[k] = s;
+                    if (w[k] < wlo[k]) wlo[k] = w[k];
+                    if (w[k] > whi[k]) whi[k] = w[k];
+                }
+            }
+        for (int k = 0; k < 3; k++) { if (wlo[k] < mlo[k]) mlo[k] = wlo[k]; if (whi[k] > mhi[k]) mhi[k] = whi[k]; }
+        int glo[3], ghi[3];
+        for (int k = 0; k < 3; k++) {
+            glo[k] = (int)floorf(wlo[k] + HO - 1); ghi[k] = (int)ceilf(whi[k] + HO);
+            if (glo[k] < 0) glo[k] = 0;
+            if (ghi[k] > HG - 1) ghi[k] = HG - 1;
+        }
+        for (int x = glo[0]; x <= ghi[0]; x++)
+            for (int y = glo[1]; y <= ghi[1]; y++)
+                for (int z = glo[2]; z <= ghi[2]; z++) {
+                    V3 d = vsub(v3(x - HO + 0.5f, y - HO + 0.5f, z - HO + 0.5f), o);
+                    int in = 1, near = 1;
+                    for (int k = 0; k < 3; k++) {
+                        float s = dot(d, ax[k]);
+                        if (s <= lo[k] + 1e-3f || s >= hi[k] - 1e-3f) in = 0;
+                        if (s < lo[k] - 0.5f - 1e-3f || s > hi[k] + 0.5f + 1e-3f) near = 0;
+                    }
+                    if (in) hg_solid[HI(x, y, z)] = 1;
+                    if (near) hg_drawn[HI(x, y, z)] = 1;
+                }
+        nel++;
+        i = j;
+    }
+    if (!nel) return 0;
+    float wb[6] = {mlo[0], mlo[1], mlo[2], mhi[0], mhi[1], mhi[2]};
+    hg_box(hg_bounds, wb, 0.5f);
+    /* what drawn faces close in is inside too: a block drawn as six planes (powder snow, mushroom
+       blocks) or a box missing faces the game culls */
+    static int stack[HN];
+    static unsigned char out[HN];
+    memset(out, 0, HN);
+    int sp = 0;
+    for (int x = 0; x < HG; x++)
+        for (int y = 0; y < HG; y++)
+            for (int z = 0; z < HG; z++)
+                if ((x == 0 || y == 0 || z == 0 || x == HG - 1 || y == HG - 1 || z == HG - 1) && !hg_drawn[HI(x, y, z)] && !out[HI(x, y, z)]) {
+                    out[HI(x, y, z)] = 1;
+                    stack[sp++] = HI(x, y, z);
+                }
+    while (sp) {
+        int c = stack[--sp], x = c / (HG * HG), y = c / HG % HG, z = c % HG;
+        static const int D[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        for (int d = 0; d < 6; d++) {
+            int X = x + D[d][0], Y = y + D[d][1], Z = z + D[d][2];
+            if (X < 0 || Y < 0 || Z < 0 || X >= HG || Y >= HG || Z >= HG) continue;
+            int k = HI(X, Y, Z);
+            if (out[k] || hg_drawn[k]) continue;
+            out[k] = 1;
+            stack[sp++] = k;
+        }
+    }
+    for (int k = 0; k < HN; k++) if (!out[k] && !hg_drawn[k]) hg_solid[k] = hg_drawn[k] = 1;
+    return nel;
+}
+
+/* What each finding is, per block: the worst state stands for the rest */
+enum { HB_WALK, HB_WALL, HB_OMISS, HB_OEXTRA, HB_KINDS };
+typedef struct { int n, vol, all, total; char state[400]; HbPart p; } HbFind;
+
+/* Vanilla's deliberate mismatches (the calibration: `cube shapes FILE minecraft` stays clean).
+   Collision above the block's top (fences, walls, fence gates: 24 px to stop jumping) is
+   never counted, nor is anything only code draws (chests, signs, beds: their models are empty). */
+typedef struct { const char *block; int kinds; } HbPass; /* block id; ns:prefix* or ns:*suffix */
+#define HBK(k) (1 << (k))
+static const HbPass HB_VANILLA_PASS[] = {
+    /* walked into on purpose */
+    {"minecraft:powder_snow", HBK(HB_WALK)},         /* players sink in unless they wear leather boots */
+    {"minecraft:nether_portal", HBK(HB_WALK)},
+    {"minecraft:sculk_shrieker", HBK(HB_WALK)},      /* only its bottom half collides: you stand in its mouth */
+    {"minecraft:potted_*", HBK(HB_WALK) | HBK(HB_OMISS)}, /* the pot collides, the plant in it doesn't */
+    /* one box round a clump of small things */
+    {"minecraft:sea_pickle", HBK(HB_WALL) | HBK(HB_OEXTRA)},
+    {"minecraft:turtle_egg", HBK(HB_WALL) | HBK(HB_OEXTRA)},
+    {"minecraft:bell", HBK(HB_WALL) | HBK(HB_OEXTRA)}, /* the bell itself is drawn by code */
+    /* contents you sink into: the liquid's surface closes the vessel */
+    {"minecraft:*_cauldron", HBK(HB_WALK) | HBK(HB_OMISS)},
+    {"minecraft:composter", HBK(HB_WALK) | HBK(HB_OMISS)},
+    /* decals on each face of an air cell: on all six they close a hollow box */
+    {"minecraft:glow_lichen", HBK(HB_WALK) | HBK(HB_OMISS)},
+    {"minecraft:resin_clump", HBK(HB_WALK) | HBK(HB_OMISS)},
+    {"minecraft:sculk_vein", HBK(HB_WALK) | HBK(HB_OMISS)},
+    {"minecraft:tripwire", HBK(HB_OEXTRA)},          /* unhooked string selects as a half slab */
+    {"minecraft:*_fence_gate", HBK(HB_OEXTRA)},      /* an open gate keeps the closed gate's selection box */
+    {NULL, 0}};
+static int hb_passed(const char *block, int kind) {
+    for (int k = 0; HB_VANILLA_PASS[k].block; k++) {
+        const char *p = HB_VANILLA_PASS[k].block;
+        size_t l = strlen(p);
+        const char *star = strchr(p, '*');
+        size_t bl = strlen(block);
+        int m = !star ? !strcmp(p, block)
+              : star[1] ? bl >= l - 1 && !strncmp(p, block, (size_t)(star - p)) && !strcmp(block + bl - strlen(star + 1), star + 1)
+              : !strncmp(p, block, l - 1);
+        if (m && (HB_VANILLA_PASS[k].kinds & HBK(kind))) return 1;
+    }
+    return 0;
+}
+
+static void hb_audit(Chk *c, const char *file, const char *block, int *nstates) {
+    int s0 = hb_find(block);
+    if (s0 < 0) return;
+    int s1 = s0;
+    while (s1 < nhb && !strcmp(hb[s1].block, block)) s1++;
+    int walk = 0, solid = 0;
+    for (int i = s0; i < s1; i++) { walk |= hb[i].walk; solid |= hb[i].solid; }
+    HbFind f[HB_KINDS];
+    memset(f, 0, sizeof f);
+    /* states that build the same model with the same shapes give the same answer */
+    typedef struct { unsigned long long h; int r[HB_KINDS][2]; HbPart p[HB_KINDS]; } Memo;
+    Memo *memo = NULL;
+    int nmemo = 0, cap = 0, drawn_any = 0, walk_seen = 0, wall_seen = 0;
+    size_t note_len = scene_note.len;
+    for (int si = s0; si < s1; si++) {
+        HbState *h = &hb[si];
+        Prop p[32];
+        int np = 0;
+        char st[400];
+        snprintf(st, sizeof st, "%s", h->state);
+        for (char *t = strtok(st, ","); t && np < 32; t = strtok(NULL, ",")) {
+            char *eq = strchr(t, '=');
+            if (!eq) continue;
+            *eq = 0;
+            snprintf(p[np].k, 64, "%s", t);
+            snprintf(p[np].v, 64, "%s", eq + 1);
+            np++;
+        }
+        memset(&B, 0, sizeof B);
+        B.cull = -1;
+        vpick_seed = -1;
+        int q0 = nquad;
+        Str chosen = {0};
+        sputn(&chosen, "", 0);
+        build_block(block, p, np, &chosen);
+        sfree(&chosen);
+        int q1 = nquad;
+        unsigned long long hh = 1469598103934665603ULL;
+#define HH(ptr, len) do { const unsigned char *u_ = (const unsigned char *)(ptr); for (size_t z_ = 0; z_ < (len); z_++) { hh ^= u_[z_]; hh *= 1099511628211ULL; } } while (0)
+        for (int q = q0; q < q1; q++) { HH(quads[q].p, sizeof quads[q].p); HH(&quads[q].elem, sizeof(int)); HH(&quads[q].part, sizeof(int)); }
+        HH(&h->ncol, sizeof(int)); HH(h->col, sizeof(float) * 6 * (size_t)h->ncol);
+        HH(&h->nout, sizeof(int)); HH(h->out, sizeof(float) * 6 * (size_t)h->nout);
+        HH(&h->invisible, sizeof(int));
+#undef HH
+        int m;
+        for (m = 0; m < nmemo && memo[m].h != hh; m++) {}
+        if (m == nmemo) {
+            if (nmemo == cap) { cap = cap ? cap * 2 : 16; memo = realloc(memo, sizeof(Memo) * (size_t)cap); }
+            Memo *me = &memo[nmemo++];
+            memset(me, 0, sizeof *me);
+            me->h = hh;
+            int nel = hg_model(q0, q1);
+            memset(hg_col, 0, HN);
+            memset(hg_out, 0, HN);
+            for (int k = 0; k < h->ncol; k++) hg_box(hg_col, h->col + 6 * k, 0);
+            for (int k = 0; k < h->nout; k++) hg_box(hg_out, h->out + 6 * k, 0);
+            if (nel) {
+                /* walk into: a part of the model 4 px thick or more with no collision in it (thinner
+                   strips are a sunk-in top like soul sand's, cactus spines, a lever's base) */
+                for (int k = 0; k < HN; k++) hg_t1[k] = hg_solid[k] && !hg_col[k];
+                me->p[HB_WALK] = hg_thick(hg_t1, hb_k, 0, HG);
+                /* invisible wall: collision 2 px or more from anything drawn, inside the block's own
+                   height (collision above it is a jump blocker) */
+                hg_dilate(hg_drawn, hg_t2);
+                for (int k = 0; k < HN; k++) hg_t1[k] = hg_col[k] && !hg_t2[k];
+                /* ...but not under a drawn part of the block: no one fits under a fence's rail or a
+                   table's top, and they meet the edge above it anyway */
+                hg_unshadow(hg_t1);
+                if (!h->invisible) me->p[HB_WALL] = hg_thick(hg_t1, 3, HO, HO + 16);
+                /* outline vs model: model the selection box misses; selection box over nothing */
+                hg_dilate(hg_out, hg_t2);
+                for (int k = 0; k < HN; k++) hg_t1[k] = hg_solid[k] && !hg_t2[k];
+                me->p[HB_OMISS] = hg_thick(hg_t1, 4, 0, HG);
+                hg_dilate(hg_bounds, hg_t2);
+                for (int k = 0; k < HN; k++) hg_t1[k] = hg_out[k] && !hg_t2[k];
+                hg_unshadow(hg_t1); /* the gap under a gate or a rail selects what is over it */
+                me->p[HB_OEXTRA] = hg_thick(hg_t1, 4, 0, HG);
+                int sv = 0, ov = 0;
+                for (int k = 0; k < HN; k++) { sv += hg_solid[k]; ov += hg_out[k]; }
+                me->r[HB_WALK][1] = me->r[HB_OMISS][1] = sv;
+                me->r[HB_OEXTRA][1] = ov;
+                me->r[HB_WALL][1] = 0;
+                for (int k = 0; k < HN; k++) me->r[HB_WALL][1] += hg_col[k];
+                me->r[0][0] = 1;
+            }
+        }
+        nquad = q0;
+        Memo *me = &memo[m];
+        if (!me->r[0][0]) continue; /* draws nothing: code draws it, or it is invisible */
+        drawn_any = 1;
+        for (int k = 0; k < HB_KINDS; k++) {
+            if (!me->p[k].vol) continue;
+            if (k == HB_WALK) walk_seen = 1;
+            if (k == HB_WALL) wall_seen = 1;
+            f[k].n++;
+            if (me->p[k].vol > f[k].vol) {
+                f[k].vol = me->p[k].vol;
+                f[k].all = me->p[k].all;
+                f[k].total = me->r[k][1];
+                f[k].p = me->p[k];
+                snprintf(f[k].state, sizeof f[k].state, "%s", h->state);
+            }
+        }
+        if (nstates) (*nstates)++;
+    }
+    free(memo);
+    if (scene_note.buf && scene_note.len > note_len) { scene_note.len = note_len; scene_note.buf[note_len] = 0; }
+    int nst = s1 - s0;
+    char tag[260], stag[260];
+    snprintf(tag, sizeof tag, "%s%s", hb_tag[0] ? "#" : "", hb_tag[0] ? hb_tag : "walk_through");
+    snprintf(stag, sizeof stag, "%s%s", hb_stag[0] ? "#" : "", hb_stag[0] ? hb_stag : "solid_by_design");
+    for (int k = 0; k < HB_KINDS; k++) {
+        HbFind *x = &f[k];
+        if (!x->n || hb_passed(block, k)) continue;
+        char where[200], in[600];
+        snprintf(where, sizeof where, "x %g..%g, y %g..%g, z %g..%g", x->p.lo[0], x->p.hi[0], x->p.lo[1], x->p.hi[1], x->p.lo[2], x->p.hi[2]);
+        if (nst == 1) snprintf(in, sizeof in, "%s", "");
+        else snprintf(in, sizeof in, " in %d of %d states (worst: %s)", x->n, nst, x->state[0] ? x->state : "-");
+        if (k == HB_WALK) {
+            if (walk) continue;
+            ck(c, 1, file, "walk into%s: the model is solid at %s (%d px3, %d+ px thick) but has no collision there: players walk into it. "
+               "Give it a collision shape matching its model's boxes (getShape/getCollisionShape), or tag it %s if it is meant to be passable",
+               in, where, x->vol, hb_k, tag);
+        } else if (k == HB_WALL) {
+            if (solid) continue;
+            ck(c, 1, file, "invisible wall%s: collision at %s (%d px3) is 2+ px from anything drawn: players bump into air. "
+               "Fit the collision shape (getCollisionShape) to the model's boxes, or tag it %s if it must stay solid",
+               in, where, x->vol, stag);
+        } else if (k == HB_OMISS) {
+            int bad = x->vol * 2 > x->total;
+            ck(c, bad, file, "outline misses the model%s: the selection box leaves out %s (%d of the model's %d px3): players can't aim at it. "
+               "Make the outline (getShape) cover the model's boxes", in, where, x->vol, x->total);
+        } else {
+            int bad = x->vol * 2 > x->total;
+            ck(c, bad, file, "outline over nothing%s: the selection box covers %s (%d of its %d px3) away from the model. "
+               "Fit the outline (getShape) to the model's boxes", in, where, x->vol, x->total);
+        }
+    }
+    if (walk && drawn_any && !walk_seen)
+        ck(c, 0, file, "tagged %s but has nothing to walk into (its collision covers every part %d+ px thick): the tag can go", tag, hb_k);
+    if (solid && drawn_any && !wall_seen) ck(c, 0, file, "tagged %s but its collision stays with its model: the tag can go", stag);
+}
+
+/* every block of the shapes file in the given namespaces (none: all) */
+static void hb_audit_all(Chk *c, char **ns, int nns, int *nblocks, int *nstates) {
+    for (int i = 0; i < nhb;) {
+        int j = i;
+        while (j < nhb && !strcmp(hb[j].block, hb[i].block)) j++;
+        const char *colon = strchr(hb[i].block, ':');
+        int want = !nns;
+        for (int k = 0; k < nns && !want; k++) want = colon && (size_t)(colon - hb[i].block) == strlen(ns[k]) && !strncmp(hb[i].block, ns[k], strlen(ns[k]));
+        if (want && colon) {
+            char file[PATH_MAX];
+            snprintf(file, sizeof file, "%.*s/blockstates/%s.json", (int)(colon - hb[i].block), hb[i].block, colon + 1);
+            hb_audit(c, file, hb[i].block, nstates);
+            (*nblocks)++;
+        }
+        i = j;
+    }
+}
+
+/* shapes FILE [NS ...]: only the hitbox audit */
+static void cmd_shapes(Reply *r, char **a, int n) {
+    char *th = take_opt(a, &n, "--thick");
+    if (n < 2) ERR("usage: shapes FILE [NS ...] [--thick N]   (FILE: one JSON line per block state; see cube -h)");
+    int k = th ? atoi(th) : 4;
+    if (k < 1 || k > 16) ERR("--thick takes 1..16 px");
+    char e[400];
+    if (hb_load(a[1], e, sizeof e)) ERR("%s", e);
+    hb_k = k;
+    __typeof__(show) saved_show = show;
+    Chk c = {{0}, 0, 0, 0, 0};
+    sputn(&c.out, "", 0);
+    int nb = 0, ns = 0;
+    hb_audit_all(&c, a + 2, n - 2, &nb, &ns);
+    r->has_data = 1;
+    sappend(&r->data, "%s", c.out.buf);
+    hb_k = 4;
+    sappend(&r->line, "ok shapes: %d blocks (%d drawn states), %d warning%s, %d note%s", nb, ns, c.warn, c.warn == 1 ? "" : "s", c.info, c.info == 1 ? "" : "s");
+    sfree(&c.out);
+    show = saved_show;
+    scene_rebuild();
+    S.dirty = 1;
+}
+
 static void cmd_check(Reply *r, char **a, int n) {
     int vanilla = take_flag(a, &n, "--vanilla");
+    char *shapes = take_opt(a, &n, "--shapes");
+    if (shapes) {
+        char e[400];
+        if (hb_load(shapes, e, sizeof e)) ERR("%s", e);
+    }
+    int hb_states = 0, hb_blocks = 0;
     chk_vanilla = vanilla;
     atlas_load();
     const char *root = vanilla ? S.vanilla : S.project;
@@ -6628,6 +7133,11 @@ static void cmd_check(Reply *r, char **a, int n) {
             List bk = {0};
             check_blockstate(&c, rel, ns, l.v[i], j, &bk, !vanilla, want_lang && lang, lang);
             if (check_zfight_blockstate(&c, rel, j, &zseen)) zfound = 1;
+            if (shapes) {
+                char bid[PATH_MAX];
+                snprintf(bid, sizeof bid, "%s:%s", ns, l.v[i]);
+                if (hb_find(bid) >= 0) { hb_audit(&c, rel, bid, &hb_states); hb_blocks++; }
+            }
             rebuilt = 1;
             for (int k = 0; k < bk.n; k++) { list_add(&baked, bk.v[k]); }
             /* every model the blockstate bakes must resolve its textures */
@@ -6697,6 +7207,8 @@ static void cmd_check(Reply *r, char **a, int n) {
         list_free(&l);
     }
     if (zfound) ck(&c, 0, "z-fighting", "fix: %s (cube zfight lists them for what is shown)", ZF_FIX);
+    if (shapes) ck(&c, 0, "hitboxes", "compared %d blocks (%d drawn states) with %s%s", hb_blocks, hb_states, shapes,
+                   hb_blocks ? "" : ": none of its blocks has a blockstate here");
     int nents = vanilla ? 0 : check_entities(&c);
     /* unused files (project only): textures no model names, models nothing bakes or inherits */
     if (!vanilla) {
@@ -7074,6 +7586,7 @@ static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
     else if (!strcmp(c, "render")) cmd_render(r, a, n);
     else if (!strcmp(c, "check")) cmd_check(r, a, n);
     else if (!strcmp(c, "zfight")) cmd_zfight(r, a, n);
+    else if (!strcmp(c, "shapes")) cmd_shapes(r, a, n);
     else if (!strcmp(c, "anim")) {
         float v;
         if (n == 2 && !strcmp(a[1], "play")) { if (!S.playing) { S.tick_t0 = now_s(); S.playing = 1; } }
@@ -7498,7 +8011,7 @@ static int abs_arg(char *out, size_t n, const char *arg) {
 }
 
 static int opt_has_value(const char *o) {
-    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--context", "--contexts", "--size", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", "--display", "--flat", "--model", "--item", "--item-model", "--x0", "--sheet", "--map", "--anim", "--time", "--yaw", "--texture", "--views", "--package", "--dir", "--class", "--part", "--noise", "--seed", "--edge", NULL};
+    static const char *v[] = {"--light", "--palette-from", "--drop", "--vary", "--cell", "--cols", "--angle", "--from", "--to", "--step", "--ticks", "--context", "--contexts", "--size", "--like", "--name", "--frame", "--frames", "--scale", "--tick", "--x", "--y", "--size", "--project", "--assets", "--display", "--flat", "--model", "--item", "--item-model", "--x0", "--sheet", "--map", "--anim", "--time", "--yaw", "--texture", "--views", "--package", "--dir", "--class", "--part", "--noise", "--seed", "--edge", "--shapes", "--thick", NULL};
     for (int k = 0; v[k]; k++) if (!strcmp(o, v[k])) return 1;
     return 0;
 }
@@ -7509,7 +8022,7 @@ static int is_path_arg(int argc, char **argv, int i) {
     /* map argv index to its positional index, skipping --options and their values */
     int pos = 0;
     for (int k = 0; k <= i; k++) {
-        if (!strncmp(argv[k], "--", 2)) { if (k == i) return 0; if (opt_has_value(argv[k])) { k++; if (k == i) return 0; } continue; }
+        if (!strncmp(argv[k], "--", 2)) { if (k == i) return 0; if (opt_has_value(argv[k])) { k++; if (k == i) return !strcmp(argv[k - 1], "--shapes"); } continue; }
         if (k == i) break;
         pos++;
     }
@@ -7518,6 +8031,7 @@ static int is_path_arg(int argc, char **argv, int i) {
     if (!strcmp(c, "entity") && !strcmp(s, "map")) return i == 3;
     if (!strcmp(c, "texture") && !strcmp(s, "timeline")) return i == 3;
     if (!strcmp(c, "project") || !strcmp(c, "assets")) return i == 1;
+    if (!strcmp(c, "shapes")) return i == 1;
     if (!strcmp(c, "export")) return i == 2 && strncmp(argv[i - 1], "--", 2);
     if (!strcmp(c, "texture") && !strcmp(s, "view")) return i == 3;
     if (!strcmp(c, "scene") && (!strcmp(s, "load") || !strcmp(s, "save"))) return i == 2 && strcmp(argv[2], "-");
@@ -7943,7 +8457,7 @@ static void usage(FILE *f) {
         "                                    (o) = mostly on the outline. Borrow a vanilla item's ramp\n"
         "\n"
         "Check (the strict pass before handing over):\n"
-        "  check [NS ...] [--vanilla]        every project model, blockstate, item, texture and\n"
+        "  check [NS ...] [--vanilla] [--shapes FILE]   every project model, blockstate, item, texture and\n"
         "      .mcmeta the way the game reads them: parse errors, missing parents/models/textures,\n"
         "      textures outside the block/item atlases, undefined #slots, bad ranges/rotations/\n"
         "      directions, unknown or ignored keys (\"shade\"), uvs past the texture edge, blockstate\n"
@@ -7951,7 +8465,19 @@ static void usage(FILE *f) {
         "      frames, stretched texels (a face's uv out of its proportions by 1.55x or more),\n"
         "      z-fighting (faces in one plane, facing the same way, that paint different\n"
         "      texels where both show: every variant and multipart combination); notes unused\n"
-        "      textures and models. Vanilla checks clean (--vanilla).\n"
+        "      textures and models. Vanilla checks clean (--vanilla). --shapes adds the hitbox audit.\n"
+        "  shapes FILE [NS ...] [--thick N]  hitboxes vs models: FILE has one JSON line per block state,\n"
+        "      dumped by the game (the mod's job: cube can't know code shapes), boxes in px:\n"
+        "        {\"block\":\"ns:id\",\"state\":\"k=v,...\",\"collision\":[[x0,y0,z0,x1,y1,z1],...],\n"
+        "         \"outline\":[...],\"render\":\"model|invisible\",\"walk_through\":false,\"solid_by_design\":false}\n"
+        "      walk_through / solid_by_design: the opt-outs for walk into / invisible wall, from tags the\n"
+        "      optional first line names: {\"walk_through_tag\":\"ns:tag\",\"solid_by_design_tag\":\"ns:tag\"}.\n"
+        "      Each state's model is built and compared on a 1 px grid: walk into (a part N px thick,\n"
+        "      default 4, with no collision), invisible wall (collision 2+ px from anything drawn,\n"
+        "      below the block's top, not under a drawn part),\n"
+        "      outline missing the model or covering nothing (notes; warnings past half).\n"
+        "      Vanilla 26.3 is clean (its deliberate cases, powder snow to potted plants, are listed in\n"
+        "      cube.c HB_VANILLA_PASS); --thick 3 or 2 lists thinner parts for a closer look\n"
         "  zfight [--between]                the flickering face pairs of what is shown (block, model or\n"
         "      scene), where they fight in block pixels; --between: only pairs from different\n"
         "      placements (seams between blocks). show/scene reports count them.\n"

@@ -17,6 +17,11 @@ second, and writing only to your project. On top of viewing and editing it can:
   textures, textures outside the atlases, undefined texture slots, states without a
   variant, ignored keys, bad animation frames, stretched texels and faces that z-fight
   in any variant or multipart combination); vanilla 26.3 checks clean;
+- audit hitboxes against models (`cube shapes FILE`, `cube check --shapes FILE`): the
+  game dumps every block state's collision and outline boxes, cube finds solid-looking
+  parts players walk into, collision where nothing is drawn (invisible walls) and
+  selection boxes that miss the model, with an opt-out tag for blocks meant to be
+  passable; vanilla 26.3 is clean;
 - lint texel density (16 texture pixels per block on every face) and texture style
   against the 1,229 vanilla 16x16 block textures;
 - make items: 16x16 textured items or 3D models, with display presets for how they are

@@ -107,6 +107,14 @@ gravel or TV static, a detail repeated on every block, faces too dark, wrong pix
   the other hides, or set one back by at least 0.1 px (0.01 px flickers from about 23 blocks
   away). `cube check` finds them in every variant and multipart combination; `cube zfight` lists
   them for what is shown, including seams between blocks in a scene (`--between`).
+- **Hitboxes match the model.** A block that looks solid must stop the player where it is drawn:
+  a metal fixture with `noCollision()`, or a full-block collision around a 4 px pane, reads as a
+  bug the moment someone walks into it. Give it a collision shape built from the model's boxes
+  (big parts; dials, screws and brackets can stay out), an outline that covers the model, and
+  tag only what is meant to be passable (a secret wall, a lamp out of reach). The game knows
+  the shapes, so the mod dumps them (one JSON line per state) and `cube shapes FILE` compares;
+  vanilla is clean, and its exceptions say what "on purpose" looks like: you sink into powder
+  snow and cauldron contents, a flower pot's plant and a fence's gap under its rail.
 
 ## Items
 
