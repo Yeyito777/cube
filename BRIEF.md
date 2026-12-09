@@ -97,6 +97,10 @@ gravel or TV static, a detail repeated on every block, faces too dark, wrong pix
 - **Small rotated details** (valve spokes, gauge needles) are fine at any angle in 26.x;
   give them their own uv region at 16 px/block like everything else.
 
+- **Square texels on every face.** A uv span must keep the face's proportions: a 16x9 px
+  pipe side takes a 16x9 slice of the texture, not all 16x16 (that squashes every texel into a
+  bar, and players notice). `cube check` warns from 1.55x; `cube lint block` lists every face's
+  px/block. The only exception is a one-texel strip painted across a face as a flat colour.
 - **No two faces in one plane.** Faces that lie flush, face the same way and overlap flicker in
   game (z-fighting): a post flush with the beam it crosses, goods sitting exactly on a deck
   plane, a decal 0.01 px off its body. Trim one so they only meet at an edge, drop the face

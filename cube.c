@@ -6387,7 +6387,37 @@ static void zf_key(Str *o, const Quad *a, const Quad *b) {
 
 static int zf_shown_in_file; /* pairs listed for the current blockstate; past ZF_PER_FILE they are only counted */
 #define ZF_PER_FILE 8
+/* stretched texels: a face whose uv span doesn't keep the texture's pixels square (the game
+   draws them as long bars). Uniform off-scale faces (miniatures) are left to `lint`. */
+static int zf_stretch_shown;
+static void stretch_report(Chk *c, const char *file, const char *state, int q0, List *seen) {
+    List *bm = built_models_p();
+    for (int i = q0; i < nquad; i++) {
+        const Quad *q = &quads[i];
+        if (!q->lint || q->uvlock || !q->tex || !q->tex->src || q->model < 0 || q->model >= bm->n) continue;
+        /* the face as drawn (rotation "rescale" widens it), in pixels */
+        float ew = vlen(vsub(q->p[1], q->p[0])) * 16, eh = vlen(vsub(q->p[3], q->p[0])) * 16;
+        if (ew < 3 || eh < 3) continue; /* thin bars and tiny bits: vanilla squeezes these (bell, sea pickle, tripwire hook) */
+        float du = q->span[0] * q->tex->fw / ew, dv = q->span[1] * q->tex->fh / eh;
+        if (du <= 0 || dv <= 0) continue;
+        if (q->span[0] * q->tex->fw / 16 <= 1.01f || q->span[1] * q->tex->fh / 16 <= 1.01f) continue; /* one texel row/column painted across: a flat colour on purpose */
+        float r = fmaxf(du, dv) / fminf(du, dv);
+        if (r < 1.55f) continue; /* vanilla's own stretches stay under this (fire's flames 1.5, dripleaf stems 1.3) */
+        char key[800];
+        snprintf(key, sizeof key, "stretch|%s#%d%s", bm->v[q->model], q->elem, DIRN[q->dir]);
+        int dup = 0;
+        for (int k = 0; k < seen->n && !dup; k++) dup = !strcmp(seen->v[k], key);
+        if (dup) continue;
+        list_add(seen, key);
+        if (zf_stretch_shown++ < ZF_PER_FILE)
+            ck(c, 1, file, "stretched texels%s%s: %s element %d %s face (%s, %gx%g px): %.1f x %.1f px/block, each texel drawn %.2gx %s than wide; give the uv the face's own proportions (16 texture px per block both ways)",
+               state && *state ? " in " : "", state && *state ? state : "", bm->v[q->model], q->elem, DIRN[q->dir], q->tex->id, roundf(ew * 10) / 10, roundf(eh * 10) / 10, du, dv, r,
+               du > dv ? "taller" : "shorter");
+    }
+}
+
 static int zf_report(Chk *c, const char *file, const char *state, int q0, List *seen) {
+    stretch_report(c, file, state, q0, seen);
     ZPair *ps;
     int np = zf_scan(q0, nquad, 0, &ps), shown = 0;
     for (int i = 0; i < np; i++) {
@@ -6414,7 +6444,9 @@ static int zf_report(Chk *c, const char *file, const char *state, int q0, List *
 static int zf_blockstate(Chk *c, const char *file, J *bs, List *seen);
 static int check_zfight_blockstate(Chk *c, const char *file, J *bs, List *seen) {
     zf_shown_in_file = 0;
+    zf_stretch_shown = 0;
     int found = zf_blockstate(c, file, bs, seen);
+    if (zf_stretch_shown > ZF_PER_FILE) ck(c, 1, file, "stretched texels: ... %d more faces (cube lint block ... lists them)", zf_stretch_shown - ZF_PER_FILE);
     if (found > ZF_PER_FILE) ck(c, 1, file, "z-fighting: ... %d more flickering face pairs (cube show block ... then cube zfight lists a state's pairs)", found - ZF_PER_FILE);
     return found;
 }
@@ -6434,7 +6466,9 @@ static int zf_blockstate(Chk *c, const char *file, J *bs, List *seen) {
                 if (!model) continue;
                 int q0 = nquad;
                 B.part = 0;
+                B.uvlock = jbool(jget(one, "uvlock"), 0);
                 build_model(model, (float)jnum(jget(one, "x"), 0), (float)jnum(jget(one, "y"), 0));
+                B.uvlock = 0;
                 found += zf_report(c, file, vars->keys[i], q0, seen);
                 nquad = q0;
             }
@@ -7914,7 +7948,8 @@ static void usage(FILE *f) {
         "      textures outside the block/item atlases, undefined #slots, bad ranges/rotations/\n"
         "      directions, unknown or ignored keys (\"shade\"), uvs past the texture edge, blockstate\n"
         "      combinations without a variant, missing items/ files and lang names, bad animation\n"
-        "      frames, z-fighting (faces in one plane, facing the same way, that paint different\n"
+        "      frames, stretched texels (a face's uv out of its proportions by 1.55x or more),\n"
+        "      z-fighting (faces in one plane, facing the same way, that paint different\n"
         "      texels where both show: every variant and multipart combination); notes unused\n"
         "      textures and models. Vanilla checks clean (--vanilla).\n"
         "  zfight [--between]                the flickering face pairs of what is shown (block, model or\n"
