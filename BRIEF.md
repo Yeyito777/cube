@@ -97,6 +97,13 @@ gravel or TV static, a detail repeated on every block, faces too dark, wrong pix
 - **Small rotated details** (valve spokes, gauge needles) are fine at any angle in 26.x;
   give them their own uv region at 16 px/block like everything else.
 
+- **No two faces in one plane.** Faces that lie flush, face the same way and overlap flicker in
+  game (z-fighting): a post flush with the beam it crosses, goods sitting exactly on a deck
+  plane, a decal 0.01 px off its body. Trim one so they only meet at an edge, drop the face
+  the other hides, or set one back by at least 0.1 px (0.01 px flickers from about 23 blocks
+  away). `cube check` finds them in every variant and multipart combination; `cube zfight` lists
+  them for what is shown, including seams between blocks in a scene (`--between`).
+
 ## Items
 
 Every item is a choice, made explicitly; `cube item presets` lists how items can be held.

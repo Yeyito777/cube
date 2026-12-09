@@ -1867,8 +1867,8 @@ static int entity_style_line(Str *o, Tex *t, int verbose) {
     return f;
 }
 
-/* two convex quads in one plane overlap by more than a sliver (separating axes) */
-static int quads_overlap(const V3 *a, const V3 *b, V3 n) {
+/* two convex quads in one plane overlap by more than minov (block units) on every separating axis */
+static int quads_overlap(const V3 *a, const V3 *b, V3 n, float minov) {
     V3 u = vsub(a[1], a[0]);
     float ul = vlen(u);
     if (ul < 1e-7f) return 0;
@@ -1887,7 +1887,7 @@ static int quads_overlap(const V3 *a, const V3 *b, V3 n) {
                 float x = pa[i][0] * ax + pa[i][1] * ay, y = pb[i][0] * ax + pb[i][1] * ay;
                 amin = fminf(amin, x); amax = fmaxf(amax, x); bmin = fminf(bmin, y); bmax = fmaxf(bmax, y);
             }
-            if (fminf(amax, bmax) - fmaxf(amin, bmin) < 0.5f / 16) return 0; /* slivers under half a pixel (vanilla legs overlap 0.2) go unseen */
+            if (fminf(amax, bmax) - fmaxf(amin, bmin) < minov) return 0;
         }
     return 1;
 }
@@ -1916,7 +1916,7 @@ static void check_zfight(Chk *c, const char *file, const EModel *m) {
                     if (vlen(nb) < 1e-9f) continue;
                     nb = vscale(nb, 1 / vlen(nb));
                     if (dot(na, nb) < 0.9995f || fabsf(dot(na, vsub(B[0], A[0]))) > 0.01f / 16) continue;
-                    hit = quads_overlap(A, B, na);
+                    hit = quads_overlap(A, B, na, 0.5f / 16); /* slivers under half a pixel (vanilla legs overlap 0.2) go unseen */
                     if (hit) hn = na;
                 }
             }

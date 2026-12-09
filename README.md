@@ -15,7 +15,8 @@ second, and writing only to your project. On top of viewing and editing it can:
   animations to tick sheets, GIFs and brightness timelines (regular blink or flicker?);
 - check a whole project strictly, the way the game loads it (missing models and
   textures, textures outside the atlases, undefined texture slots, states without a
-  variant, ignored keys, bad animation frames); vanilla 26.3 checks clean;
+  variant, ignored keys, bad animation frames, faces that z-fight in any variant or
+  multipart combination); vanilla 26.3 checks clean;
 - lint texel density (16 texture pixels per block on every face) and texture style
   against the 1,229 vanilla 16x16 block textures;
 - make items: 16x16 textured items or 3D models, with display presets for how they are

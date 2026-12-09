@@ -418,6 +418,8 @@ typedef struct {
     int lint;       /* 0: not a texel-density face (item extrusion walls, zero-size faces) */
     int cull;       /* world direction of the cullface, -1 none */
     int place;      /* placement index (scene) */
+    int part;       /* which blockstate apply (multipart part) made it */
+    int uvlock;     /* its variant has uvlock (the game keeps the texture world-aligned; cube draws it unlocked) */
     int emit;       /* light_emission 0..15 */
     int elem, dir;  /* element index / face direction in its model */
     int model;      /* index into built_models */
@@ -443,7 +445,7 @@ static const V3 DIRV[6] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0,
 /* what the current build call is producing (set by build_* before add_quad) */
 static struct {
     V3 off;          /* placement offset, MC units */
-    int place, model, elem, dir, cull, emit, lint;
+    int place, part, uvlock, model, elem, dir, cull, emit, lint;
     float ext[2], span[2];
 } B;
 static List *built_models_p(void);
@@ -529,7 +531,7 @@ static void add_quad(const V3 c[4], const float uv[4], int uvrot, Tex *tex, int 
     /* a 90/270 uv rotation swaps which face axis the texture's u runs along */
     q->span[0] = (k & 1) ? B.span[1] : B.span[0];
     q->span[1] = (k & 1) ? B.span[0] : B.span[1];
-    q->lint = B.lint; q->cull = B.cull; q->place = B.place; q->emit = B.emit;
+    q->lint = B.lint; q->cull = B.cull; q->place = B.place; q->part = B.part; q->uvlock = B.uvlock; q->emit = B.emit;
     q->elem = B.elem; q->dir = B.dir; q->model = B.model;
     q->ent = 0; q->ekind = 0; q->cutout = 0; q->alpha = 1;
     for (int i = 0; i < 4; i++) q->light[i] = 1;
@@ -843,7 +845,10 @@ static void apply_variant(const J *v) {
     }
     const char *model = jstr(jget(v, "model"));
     if (!model) { note("variant without a model"); return; }
+    B.part++;
+    B.uvlock = jbool(jget(v, "uvlock"), 0);
     build_model(model, (float)jnum(jget(v, "x"), 0), (float)jnum(jget(v, "y"), 0));
+    B.uvlock = 0;
 }
 
 static int build_block(const char *name, const Prop *p, int np, Str *chosen) {
@@ -2286,8 +2291,11 @@ static void item_build(void) {
     list_free(&ids);
 }
 
+static int zf_count(void);
 static void show_report(Reply *r) {
     sappend(&r->line, "ok %s, %d quads", scene_desc, nquad);
+    int zf = zf_count();
+    if (zf) sappend(&r->line, "; %d flickering face pair%s (cube zfight)", zf, zf == 1 ? "" : "s");
     if (scene_note.len) sappend(&r->line, "; note: %s", scene_note.buf);
 }
 
@@ -4151,6 +4159,8 @@ static int scene_op(Reply *r, char **a, int n) {
 static void scene_report(Reply *r) {
     sappend(&r->line, "ok %d placement%s, %d entit%s, %d quads", nplaces, nplaces == 1 ? "" : "s", scene_entities_count(), scene_entities_count() == 1 ? "y" : "ies", nquad);
     if (nplaces) sappend(&r->line, ", centre %.3g %.3g %.3g", S.target.x, S.target.y, S.target.z);
+    int zf = zf_count();
+    if (zf) sappend(&r->line, "; %d flickering face pair%s (cube zfight)", zf, zf == 1 ? "" : "s");
     if (scene_note.len) sappend(&r->line, "; note: %s", scene_note.buf);
 }
 
@@ -6109,6 +6119,414 @@ static void check_texture(Chk *c, const char *file, const char *png) {
 
 #include "entity.c"
 
+/* ------------------------------------------------- z-fighting (block models) */
+
+/* Faces that lie in one plane, face the same way and overlap flicker in game: the depth
+   buffer cannot order them, so pixels swap between the two as the camera moves. A spot
+   only fights where both faces paint an opaque texel and the two texels differ, and where
+   no solid element hides it (fence arms inside the post, wall sides under the post's top
+   paint the same world-locked texels, redstone overlays agree pixel for pixel). The same
+   rectangle twice draws in order (grass's tinted side overlay) and never fights. */
+#define ZF_PLANE (0.02f / 16) /* closer than this is one plane to the depth buffer */
+#define ZF_SLIVER (0.05f / 16)
+
+typedef struct { int a, b, n; float lo[3], hi[3]; } ZPair;
+typedef struct { int i, dir; float d; V3 n; } ZKey;
+typedef struct { V3 lo, hi; } ZBox;
+
+static int zkey_cmp(const void *x, const void *y) {
+    const ZKey *a = x, *b = y;
+    if (a->dir != b->dir) return a->dir - b->dir;
+    return a->d < b->d ? -1 : a->d > b->d;
+}
+
+/* a quad corner in pixels of its own block (scene placements subtract their position) */
+static V3 zf_local(const Quad *q, V3 p) {
+    V3 o = v3(0, 0, 0);
+    if (show.kind == SHOW_SCENE && q->place >= 0 && q->place < nplaces) o = v3((float)places[q->place].x, (float)places[q->place].y, (float)places[q->place].z);
+    return vscale(vadd(vsub(p, o), v3(0.5f, 0.5f, 0.5f)), 16);
+}
+
+/* the texel colour a quad paints at a point of its plane (0 alpha: none); s,t: its own params */
+static uint32_t zf_texel(const Quad *q, V3 p, int wd) {
+    float uv[2];
+    if (q->uvlock && wd >= 0) { /* world-aligned like the game's uvlock (the default uv of the face where it now is) */
+        V3 l = zf_local(q, p);
+        switch (wd) {
+        case D_DOWN:  uv[0] = l.x; uv[1] = 16 - l.z; break;
+        case D_UP:    uv[0] = l.x; uv[1] = l.z; break;
+        case D_NORTH: uv[0] = 16 - l.x; uv[1] = 16 - l.y; break;
+        case D_SOUTH: uv[0] = l.x; uv[1] = 16 - l.y; break;
+        case D_WEST:  uv[0] = l.z; uv[1] = 16 - l.y; break;
+        default:      uv[0] = 16 - l.z; uv[1] = 16 - l.y; break;
+        }
+        uv[0] = fmodf(fmodf(uv[0], 16) + 16, 16); uv[1] = fmodf(fmodf(uv[1], 16) + 16, 16);
+    } else {
+        V3 e1 = vsub(q->p[1], q->p[0]), e3 = vsub(q->p[3], q->p[0]);
+        float l1 = dot(e1, e1), l3 = dot(e3, e3);
+        float s = l1 > 1e-12f ? dot(vsub(p, q->p[0]), e1) / l1 : 0, t = l3 > 1e-12f ? dot(vsub(p, q->p[0]), e3) / l3 : 0;
+        for (int k = 0; k < 2; k++) uv[k] = 16 * (q->uv[0][k] + s * (q->uv[1][k] - q->uv[0][k]) + t * (q->uv[3][k] - q->uv[0][k]));
+    }
+    return tex_at_uv(q->tex, uv[0], uv[1]);
+}
+
+static int zf_inside(const Quad *q, V3 p) {
+    V3 e1 = vsub(q->p[1], q->p[0]), e3 = vsub(q->p[3], q->p[0]);
+    float l1 = dot(e1, e1), l3 = dot(e3, e3);
+    if (l1 < 1e-12f || l3 < 1e-12f) return 0;
+    float s = dot(vsub(p, q->p[0]), e1) / l1, t = dot(vsub(p, q->p[0]), e3) / l3;
+    return s > -1e-4f && s < 1 + 1e-4f && t > -1e-4f && t < 1 + 1e-4f;
+}
+
+static int zf_same_rect(const Quad *a, const Quad *b) {
+    for (int i = 0; i < 4; i++) {
+        int f = 0;
+        for (int k = 0; k < 4 && !f; k++) f = vlen(vsub(a->p[i], b->p[k])) < 1e-5f;
+        if (!f) return 0;
+    }
+    return 1;
+}
+
+static int zf_owner_cmp(const void *x, const void *y) {
+    const Quad *a = &quads[*(const int *)x], *b = &quads[*(const int *)y];
+    if (a->place != b->place) return a->place - b->place;
+    if (a->part != b->part) return a->part - b->part;
+    if (a->model != b->model) return a->model - b->model;
+    return a->elem - b->elem;
+}
+
+/* every texel the face shows is opaque (sheets like bamboo_fence have empty corners) */
+static int zf_face_opaque(const Quad *q) {
+    Tex *t = q->tex;
+    if (!t || !t->src || !t->px) return 0;
+    if (tex_opaque(t)) return 1;
+    float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f;
+    for (int c = 0; c < 4; c++) { u0 = fminf(u0, q->uv[c][0]); u1 = fmaxf(u1, q->uv[c][0]); v0 = fminf(v0, q->uv[c][1]); v1 = fmaxf(v1, q->uv[c][1]); }
+    int x0 = (int)floorf(u0 * t->fw + 1e-3f), x1 = (int)ceilf(u1 * t->fw - 1e-3f), y0 = (int)floorf(v0 * t->fh + 1e-3f), y1 = (int)ceilf(v1 * t->fh - 1e-3f);
+    if (x1 <= x0) x1 = x0 + 1;
+    if (y1 <= y0) y1 = y0 + 1;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            if ((tex_at_uv(t, (x + 0.5f) * 16.0f / t->fw, (y + 0.5f) * 16.0f / t->fh) >> 24) < 255) return 0;
+    return 1;
+}
+
+/* elements that are closed opaque boxes: what lies strictly inside one is never seen */
+static int zf_solids(int q0, int q1, ZBox **out) {
+    int n = q1 - q0, ns = 0;
+    int *ix = malloc(sizeof(int) * (size_t)(n ? n : 1));
+    ZBox *bx = malloc(sizeof(ZBox) * (size_t)(n ? n : 1));
+    for (int i = 0; i < n; i++) ix[i] = q0 + i;
+    qsort(ix, (size_t)n, sizeof *ix, zf_owner_cmp);
+    for (int i = 0; i < n;) {
+        int j = i;
+        while (j < n && !zf_owner_cmp(&ix[i], &ix[j])) j++;
+        int dirs = 0, ok = 1;
+        V3 lo = v3(1e9f, 1e9f, 1e9f), hi = v3(-1e9f, -1e9f, -1e9f);
+        for (int k = i; k < j && ok; k++) {
+            const Quad *q = &quads[ix[k]];
+            if (q->ent || !zf_face_opaque(q)) { ok = 0; break; }
+            V3 nm = vnorm(vcross(vsub(q->p[3], q->p[0]), vsub(q->p[1], q->p[0])));
+            int d = -1;
+            for (int e = 0; e < 6; e++) if (dot(nm, DIRV[e]) > 0.9995f) d = e;
+            if (d < 0) { ok = 0; break; }
+            dirs |= 1 << d;
+            for (int c = 0; c < 4; c++) {
+                V3 p = q->p[c];
+                lo = v3(fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z));
+                hi = v3(fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z));
+            }
+        }
+        if (ok && dirs == 63 && hi.x - lo.x > 2 * ZF_PLANE && hi.y - lo.y > 2 * ZF_PLANE && hi.z - lo.z > 2 * ZF_PLANE) {
+            bx[ns].lo = vadd(lo, v3(ZF_PLANE, ZF_PLANE, ZF_PLANE));
+            bx[ns].hi = vsub(hi, v3(ZF_PLANE, ZF_PLANE, ZF_PLANE));
+            ns++;
+        }
+        i = j;
+    }
+    free(ix);
+    *out = bx;
+    return ns;
+}
+
+/* sample the overlap: count spots where both paint different opaque texels and nothing hides them */
+static int zf_fight(const Quad *a, const Quad *b, int wd, const ZBox *sol, int nsol, ZPair *pr) {
+    V3 e1 = vsub(a->p[1], a->p[0]), e3 = vsub(a->p[3], a->p[0]), nrm = vnorm(vcross(e3, e1));
+    int nu = (int)ceilf(vlen(e1) * 16 / 0.25f), nv = (int)ceilf(vlen(e3) * 16 / 0.25f);
+    nu = nu < 1 ? 1 : nu > 128 ? 128 : nu;
+    nv = nv < 1 ? 1 : nv > 128 ? 128 : nv;
+    /* only the solids near the overlap */
+    V3 lo = v3(1e9f, 1e9f, 1e9f), hi = v3(-1e9f, -1e9f, -1e9f);
+    for (int c = 0; c < 4; c++) {
+        lo = v3(fminf(lo.x, a->p[c].x), fminf(lo.y, a->p[c].y), fminf(lo.z, a->p[c].z));
+        hi = v3(fmaxf(hi.x, a->p[c].x), fmaxf(hi.y, a->p[c].y), fmaxf(hi.z, a->p[c].z));
+    }
+    int *near = malloc(sizeof(int) * (size_t)(nsol ? nsol : 1)), nn = 0;
+    lo = vsub(lo, v3(0.1f / 16, 0.1f / 16, 0.1f / 16));
+    hi = vadd(hi, v3(0.1f / 16, 0.1f / 16, 0.1f / 16));
+    for (int k = 0; k < nsol; k++)
+        if (sol[k].lo.x < hi.x && sol[k].hi.x > lo.x && sol[k].lo.y < hi.y && sol[k].hi.y > lo.y && sol[k].lo.z < hi.z && sol[k].hi.z > lo.z) near[nn++] = k;
+    int cnt = 0;
+    for (int c = 0; c < 3; c++) { pr->lo[c] = 1e9f; pr->hi[c] = -1e9f; }
+    for (int iu = 0; iu < nu; iu++)
+        for (int iv = 0; iv < nv; iv++) {
+            V3 p = vadd(a->p[0], vadd(vscale(e1, (iu + 0.5f) / nu), vscale(e3, (iv + 0.5f) / nv)));
+            if (!zf_inside(b, p)) continue;
+            /* hidden when just in front of the spot is inside a solid element (it is buried, or faces into one) */
+            V3 f = vadd(p, vscale(nrm, 0.05f / 16));
+            int hid = 0;
+            for (int k = 0; k < nn && !hid; k++) {
+                const ZBox *s = &sol[near[k]];
+                hid = f.x > s->lo.x && f.x < s->hi.x && f.y > s->lo.y && f.y < s->hi.y && f.z > s->lo.z && f.z < s->hi.z;
+            }
+            if (hid) continue;
+            uint32_t ca = zf_texel(a, p, wd), cb = zf_texel(b, p, wd);
+            if ((ca >> 24) < 26 || (cb >> 24) < 26) continue; /* cutout: only one draws here */
+            int same = a->tint == b->tint && a->tcol == b->tcol;
+            for (int sh = 0; sh < 24 && same; sh += 8) same = abs((int)((ca >> sh) & 255) - (int)((cb >> sh) & 255)) <= 2;
+            if (same) continue;
+            cnt++;
+            V3 l = zf_local(a, p);
+            float v[3] = {l.x, l.y, l.z};
+            for (int c = 0; c < 3; c++) { pr->lo[c] = fminf(pr->lo[c], v[c]); pr->hi[c] = fmaxf(pr->hi[c], v[c]); }
+        }
+    free(near);
+    /* widen the sample centres back to the sampled cells */
+    float hu = vlen(e1) * 16 / nu / 2, hv = vlen(e3) * 16 / nv / 2, hw = fmaxf(hu, hv);
+    int pax = fabsf(nrm.x) > 0.9995f ? 0 : fabsf(nrm.y) > 0.9995f ? 1 : fabsf(nrm.z) > 0.9995f ? 2 : -1;
+    for (int c = 0; c < 3; c++) if (cnt && c != pax) { pr->lo[c] -= hw; pr->hi[c] += hw; }
+    pr->n = cnt;
+    return cnt >= 4; /* a quarter of a pixel or more (rounding at rotated edges makes stray single spots) */
+}
+
+/* flickering pairs among quads[q0, q1); cross_only: only pairs from different placements */
+static int zf_scan(int q0, int q1, int cross_only, ZPair **out) {
+    int n = q1 - q0, nk = 0, np = 0, cap = 0;
+    ZKey *k = malloc(sizeof(ZKey) * (size_t)(n ? n : 1));
+    ZPair *ps = NULL;
+    ZBox *sol = NULL;
+    int nsol = -1;
+    for (int i = 0; i < n; i++) {
+        const Quad *q = &quads[q0 + i];
+        if (q->ent) continue;
+        V3 nm = vcross(vsub(q->p[3], q->p[0]), vsub(q->p[1], q->p[0])); /* outward, as the renderer culls */
+        float l = vlen(nm);
+        if (l < 1e-9f) continue;
+        nm = vscale(nm, 1 / l);
+        int dir = 6;
+        for (int d = 0; d < 6; d++) if (dot(nm, DIRV[d]) > 0.9995f) dir = d;
+        k[nk].i = q0 + i; k[nk].dir = dir; k[nk].d = dot(nm, q->p[0]); k[nk].n = nm;
+        nk++;
+    }
+    qsort(k, (size_t)nk, sizeof *k, zkey_cmp);
+    for (int i = 0; i < nk; i++)
+        for (int j = i + 1; j < nk && k[j].dir == k[i].dir; j++) {
+            if (k[i].dir < 6 && k[j].d - k[i].d > ZF_PLANE) break;
+            int ia = k[i].i < k[j].i ? k[i].i : k[j].i, ib = k[i].i < k[j].i ? k[j].i : k[i].i;
+            const Quad *a = &quads[ia], *b = &quads[ib];
+            if (k[i].dir == 6 && (dot(k[i].n, k[j].n) < 0.9995f || fabsf(dot(k[i].n, vsub(b->p[0], a->p[0]))) > ZF_PLANE)) continue;
+            if (a->place == b->place && a->part == b->part && a->model == b->model && a->elem == b->elem) continue;
+            if (cross_only && a->place == b->place) continue;
+            if (zf_same_rect(a, b) || !quads_overlap(a->p, b->p, k[i].n, ZF_SLIVER)) continue;
+            if (nsol < 0) nsol = zf_solids(q0, q1, &sol);
+            ZPair pr = {ia, ib, 0, {0}, {0}};
+            if (!zf_fight(a, b, k[i].dir < 6 ? k[i].dir : -1, sol, nsol, &pr)) continue;
+            if (np == cap) { cap = cap ? cap * 2 : 16; ps = realloc(ps, sizeof(ZPair) * (size_t)cap); }
+            ps[np++] = pr;
+        }
+    free(k);
+    free(sol);
+    if (out) *out = ps; else free(ps);
+    return np;
+}
+
+static void zf_describe(Str *o, const ZPair *pr, int with_place) {
+    List *bm = built_models_p();
+    const Quad *a = &quads[pr->a], *b = &quads[pr->b];
+    const Quad *qs[2] = {a, b};
+    for (int s = 0; s < 2; s++) {
+        const Quad *q = qs[s];
+        if (s) sappend(o, " and ");
+        if (with_place && q->place >= 0 && q->place < nplaces)
+            sappend(o, "%s at %d %d %d: ", places[q->place].id, places[q->place].x, places[q->place].y, places[q->place].z);
+        sappend(o, "%s element %d %s face", q->model >= 0 && q->model < bm->n ? bm->v[q->model] : "?", q->elem, DIRN[q->dir]);
+    }
+    V3 n = vnorm(vcross(vsub(a->p[3], a->p[0]), vsub(a->p[1], a->p[0])));
+    int ax = fabsf(n.x) > 0.9995f ? 0 : fabsf(n.y) > 0.9995f ? 1 : fabsf(n.z) > 0.9995f ? 2 : -1;
+    float gap = fabsf(dot(n, vsub(b->p[0], a->p[0]))) * 16;
+    int wd = -1;
+    for (int d = 0; d < 6; d++) if (dot(n, DIRV[d]) > 0.9995f) wd = d;
+    if (ax < 0) sappend(o, ": both lie in one slanted plane and fight around x %g..%g, y %g..%g, z %g..%g",
+                        roundf(pr->lo[0] * 10) / 10, roundf(pr->hi[0] * 10) / 10, roundf(pr->lo[1] * 10) / 10, roundf(pr->hi[1] * 10) / 10, roundf(pr->lo[2] * 10) / 10, roundf(pr->hi[2] * 10) / 10);
+    else {
+        static const char AX[3] = {'x', 'y', 'z'};
+        V3 pl = zf_local(a, a->p[0]);
+        float pv[3] = {pl.x, pl.y, pl.z};
+        sappend(o, ": both face %s in the plane %c=%g and fight over", DIRN[wd], AX[ax], roundf(pv[ax] * 100) / 100);
+        int first = 1;
+        for (int c = 0; c < 3; c++) {
+            if (c == ax) continue;
+            sappend(o, "%s %c %g..%g", first ? "" : ",", AX[c], roundf(pr->lo[c] * 100) / 100, roundf(pr->hi[c] * 100) / 100);
+            first = 0;
+        }
+    }
+    /* a 24-bit depth buffer with the game's 0.05 near plane separates planes g blocks apart out to about sqrt(g * 0.05 * 2^24) */
+    if (gap > 1e-3f) sappend(o, " (%.3g px apart: the depth buffer loses them past about %.0f blocks)", gap, sqrtf(gap / 16 * 0.05f * 16777216.0f));
+}
+
+static const char *ZF_FIX = "trim one so they only meet at an edge, drop a face the other hides, or set one back at least 0.1 px";
+
+/* a pair's identity, independent of the state it was found in */
+static void zf_key(Str *o, const Quad *a, const Quad *b) {
+    List *bm = built_models_p();
+    char x[700], y[700];
+    snprintf(x, sizeof x, "%s#%d%s", a->model >= 0 && a->model < bm->n ? bm->v[a->model] : "?", a->elem, DIRN[a->dir]);
+    snprintf(y, sizeof y, "%s#%d%s", b->model >= 0 && b->model < bm->n ? bm->v[b->model] : "?", b->elem, DIRN[b->dir]);
+    sappend(o, "%s|%s", strcmp(x, y) < 0 ? x : y, strcmp(x, y) < 0 ? y : x);
+}
+
+static int zf_shown_in_file; /* pairs listed for the current blockstate; past ZF_PER_FILE they are only counted */
+#define ZF_PER_FILE 8
+static int zf_report(Chk *c, const char *file, const char *state, int q0, List *seen) {
+    ZPair *ps;
+    int np = zf_scan(q0, nquad, 0, &ps), shown = 0;
+    for (int i = 0; i < np; i++) {
+        Str key = {0}, msg = {0};
+        sputn(&key, "", 0);
+        sputn(&msg, "", 0);
+        zf_key(&key, &quads[ps[i].a], &quads[ps[i].b]);
+        int dup = 0;
+        for (int k = 0; k < seen->n && !dup; k++) dup = !strcmp(seen->v[k], key.buf);
+        if (!dup) {
+            list_add(seen, key.buf);
+            zf_describe(&msg, &ps[i], 0);
+            if (zf_shown_in_file++ < ZF_PER_FILE) ck(c, 1, file, "z-fighting%s%s: %s: they flicker in game", state && *state ? " in " : "", state && *state ? state : "", msg.buf);
+            shown++;
+        }
+        sfree(&key);
+        sfree(&msg);
+    }
+    free(ps);
+    return shown;
+}
+
+/* every model a blockstate can show, and every multipart combination of parts */
+static int zf_blockstate(Chk *c, const char *file, J *bs, List *seen);
+static int check_zfight_blockstate(Chk *c, const char *file, J *bs, List *seen) {
+    zf_shown_in_file = 0;
+    int found = zf_blockstate(c, file, bs, seen);
+    if (found > ZF_PER_FILE) ck(c, 1, file, "z-fighting: ... %d more flickering face pairs (cube show block ... then cube zfight lists a state's pairs)", found - ZF_PER_FILE);
+    return found;
+}
+static int zf_blockstate(Chk *c, const char *file, J *bs, List *seen) {
+    int found = 0;
+    memset(&B, 0, sizeof B);
+    B.cull = -1;
+    vpick_seed = -1;
+    J *vars = jget(bs, "variants"), *mp = jget(bs, "multipart");
+    if (vars && vars->t == J_OBJ) {
+        for (int i = 0; i < vars->n; i++) {
+            J *v = vars->items[i];
+            int na = v->t == J_ARR ? v->n : 1;
+            for (int k = 0; k < na; k++) {
+                J *one = v->t == J_ARR ? v->items[k] : v;
+                const char *model = jstr(jget(one, "model"));
+                if (!model) continue;
+                int q0 = nquad;
+                B.part = 0;
+                build_model(model, (float)jnum(jget(one, "x"), 0), (float)jnum(jget(one, "y"), 0));
+                found += zf_report(c, file, vars->keys[i], q0, seen);
+                nquad = q0;
+            }
+        }
+        return found;
+    }
+    if (!mp || mp->t != J_ARR || !mp->n) return found;
+    static PDom dom[32];
+    int nd = 0;
+    for (int i = 0; i < mp->n; i++) collect_when(jget(mp->items[i], "when"), dom, &nd);
+    for (int i = 0; i < nd; i++) { /* the values no condition names exist too */
+        int has_t = 0, has_f = 0, has_none = 0;
+        for (int j = 0; j < dom[i].nv; j++) {
+            has_t |= !strcmp(dom[i].v[j], "true");
+            has_f |= !strcmp(dom[i].v[j], "false");
+            has_none |= !strcmp(dom[i].v[j], "none");
+        }
+        if (has_t && !has_f) pdom_add(dom, &nd, dom[i].k, "false");
+        else if (has_f && !has_t) pdom_add(dom, &nd, dom[i].k, "true");
+        else if (!has_t && !has_f && !has_none) pdom_add(dom, &nd, dom[i].k, "(other)");
+    }
+    long long total = 1;
+    for (int i = 0; i < nd && total <= 20000; i++) total *= dom[i].nv ? dom[i].nv : 1;
+    if (total > 20000) {
+        ck(c, 0, file, "z-fighting: %lld multipart states, too many to try each; checked each part alone", total);
+        for (int i = 0; i < mp->n; i++) {
+            int q0 = nquad;
+            B.part = 0;
+            apply_variant(jget(mp->items[i], "apply"));
+            char where[40];
+            snprintf(where, sizeof where, "multipart %d", i);
+            found += zf_report(c, file, where, q0, seen);
+            nquad = q0;
+        }
+        return found;
+    }
+    List masks = {0};
+    char *mask = malloc((size_t)mp->n + 1);
+    int odo[32] = {0};
+    for (long long it = 0; it < total; it++) {
+        Prop p[32];
+        int np = 0;
+        for (int q = 0; q < nd; q++) {
+            if (!dom[q].nv) continue;
+            snprintf(p[np].k, 64, "%s", dom[q].k);
+            snprintf(p[np].v, 64, "%s", dom[q].v[odo[q]]);
+            np++;
+        }
+        for (int q = nd - 1; q >= 0; q--) { if (++odo[q] < dom[q].nv) break; odo[q] = 0; }
+        int on = 0;
+        for (int i = 0; i < mp->n; i++) { mask[i] = when_match(jget(mp->items[i], "when"), p, np) ? '1' : '0'; on += mask[i] == '1'; }
+        mask[mp->n] = 0;
+        if (on < 1) continue;
+        int dup = 0;
+        for (int k = 0; k < masks.n && !dup; k++) dup = !strcmp(masks.v[k], mask);
+        if (dup) continue;
+        list_add(&masks, mask);
+        int q0 = nquad;
+        B.part = 0;
+        for (int i = 0; i < mp->n; i++) if (mask[i] == '1') apply_variant(jget(mp->items[i], "apply"));
+        Str st = {0};
+        sputn(&st, "", 0);
+        for (int q = 0; q < np; q++) if (strcmp(p[q].v, "(other)")) sappend(&st, "%s%s=%s", st.len ? "," : "", p[q].k, p[q].v);
+        found += zf_report(c, file, st.buf, q0, seen);
+        sfree(&st);
+        nquad = q0;
+    }
+    free(mask);
+    list_free(&masks);
+    return found;
+}
+
+/* zfight: list the flickering face pairs of what is shown */
+static int zf_count(void) { return show.kind == SHOW_ENTITY || show.kind == SHOW_ITEM ? 0 : zf_scan(0, nquad, 0, NULL); }
+
+static void cmd_zfight(Reply *r, char **a, int n) {
+    int cross = take_flag(a, &n, "--between");
+    if (n != 1) ERR("usage: zfight [--between]");
+    if (show.kind == SHOW_ENTITY || show.kind == SHOW_ITEM) ERR("zfight looks at blocks, models and scenes (cube check covers entities)");
+    ZPair *ps;
+    int np = zf_scan(0, nquad, cross, &ps);
+    r->has_data = 1;
+    sputn(&r->data, "", 0);
+    for (int i = 0; i < np; i++) {
+        zf_describe(&r->data, &ps[i], show.kind == SHOW_SCENE);
+        sappend(&r->data, "\n");
+    }
+    free(ps);
+    sappend(&r->line, "ok %d flickering face pair%s%s%s", np, np == 1 ? "" : "s", cross ? " between placements" : "", np ? "; " : "");
+    if (np) sappend(&r->line, "%s", ZF_FIX);
+}
+
 static void cmd_check(Reply *r, char **a, int n) {
     int vanilla = take_flag(a, &n, "--vanilla");
     chk_vanilla = vanilla;
@@ -6117,7 +6535,8 @@ static void cmd_check(Reply *r, char **a, int n) {
     Chk c = {{0}, 0, 0, 0, 0};
     int rebuilt = 0; /* the first-person test builds each item; the view is put back after */
     __typeof__(show) saved_show = show;
-    List baked = {0}, texrefs = {0}, projtex = {0}, models = {0};
+    List baked = {0}, texrefs = {0}, projtex = {0}, models = {0}, zseen = {0};
+    int zfound = 0;
     char ad[PATH_MAX];
     snprintf(ad, sizeof ad, "%s/assets", root);
     DIR *d = opendir(ad);
@@ -6174,6 +6593,8 @@ static void cmd_check(Reply *r, char **a, int n) {
             if (!j) { ck(&c, 2, rel, "%s", e); continue; }
             List bk = {0};
             check_blockstate(&c, rel, ns, l.v[i], j, &bk, !vanilla, want_lang && lang, lang);
+            if (check_zfight_blockstate(&c, rel, j, &zseen)) zfound = 1;
+            rebuilt = 1;
             for (int k = 0; k < bk.n; k++) { list_add(&baked, bk.v[k]); }
             /* every model the blockstate bakes must resolve its textures */
             for (int k = 0; k < bk.n; k++) {
@@ -6241,6 +6662,7 @@ static void cmd_check(Reply *r, char **a, int n) {
         }
         list_free(&l);
     }
+    if (zfound) ck(&c, 0, "z-fighting", "fix: %s (cube zfight lists them for what is shown)", ZF_FIX);
     int nents = vanilla ? 0 : check_entities(&c);
     /* unused files (project only): textures no model names, models nothing bakes or inherits */
     if (!vanilla) {
@@ -6287,7 +6709,7 @@ static void cmd_check(Reply *r, char **a, int n) {
     sappend(&r->line, "ok %s: %d files (%d entit%s), %d error%s, %d warning%s, %d note%s", vanilla ? "vanilla" : "project", c.files, nents, nents == 1 ? "y" : "ies",
             c.err, c.err == 1 ? "" : "s", c.warn, c.warn == 1 ? "" : "s", c.info, c.info == 1 ? "" : "s");
     sfree(&c.out);
-    list_free(&baked); list_free(&texrefs); list_free(&projtex); list_free(&models); list_free(&nss);
+    list_free(&baked); list_free(&texrefs); list_free(&projtex); list_free(&models); list_free(&nss); list_free(&zseen);
     if (rebuilt) { show = saved_show; scene_rebuild(); S.dirty = 1; }
 }
 
@@ -6617,6 +7039,7 @@ static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
     else if (!strcmp(c, "entity")) cmd_entity(r, a, n, payload, plen);
     else if (!strcmp(c, "render")) cmd_render(r, a, n);
     else if (!strcmp(c, "check")) cmd_check(r, a, n);
+    else if (!strcmp(c, "zfight")) cmd_zfight(r, a, n);
     else if (!strcmp(c, "anim")) {
         float v;
         if (n == 2 && !strcmp(a[1], "play")) { if (!S.playing) { S.tick_t0 = now_s(); S.playing = 1; } }
@@ -7491,7 +7914,12 @@ static void usage(FILE *f) {
         "      textures outside the block/item atlases, undefined #slots, bad ranges/rotations/\n"
         "      directions, unknown or ignored keys (\"shade\"), uvs past the texture edge, blockstate\n"
         "      combinations without a variant, missing items/ files and lang names, bad animation\n"
-        "      frames; notes unused textures and models. Vanilla checks clean (--vanilla).\n"
+        "      frames, z-fighting (faces in one plane, facing the same way, that paint different\n"
+        "      texels where both show: every variant and multipart combination); notes unused\n"
+        "      textures and models. Vanilla checks clean (--vanilla).\n"
+        "  zfight [--between]                the flickering face pairs of what is shown (block, model or\n"
+        "      scene), where they fight in block pixels; --between: only pairs from different\n"
+        "      placements (seams between blocks). show/scene reports count them.\n"
         "\n"
         "Models:\n"
         "  model presets [FILTER]            vanilla templates (parents) + variables they need\n"
