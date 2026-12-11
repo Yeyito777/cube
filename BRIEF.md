@@ -23,6 +23,10 @@ export CUBE_SOCKET=/tmp/cube-$NAME.sock            # your own socket
 cube serve --headless --project DIR                  # run it in the background
 ```
 
+No way to keep a background server (a sandbox)? `cube run --project DIR COMMAND` runs one
+command without a server, and `cube run --project DIR < lines` runs several in order (a view
+set up with show/light/camera, then render).
+
 DIR is the resource root you are editing: a mod's `src/main/resources` or a resource
 pack. Everything you write lands there in Minecraft's own formats. Vanilla assets come
 from `cube assets fetch` (once per machine). Look at renders with your image viewer

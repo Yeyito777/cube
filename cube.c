@@ -7909,11 +7909,12 @@ static void default_roots(void) {
     else { snprintf(b, sizeof b, "%s/.cache/cube/vanilla/current", home ? home : "/tmp"); set_root(S.vanilla, b); }
 }
 
-static int serve(int argc, char **argv) {
-    int headless = 0;
+/* state setup shared by serve and run: options, camera, defaults, the start view */
+static int state_init(int argc, char **argv, int *headless, int one_shot, int *first_cmd) {
     S.w = 960; S.h = 720;
+    if (first_cmd) *first_cmd = argc;
     for (int i = 0; i < argc; i++) {
-        if (!strcmp(argv[i], "--headless")) headless = 1;
+        if (!one_shot && !strcmp(argv[i], "--headless")) *headless = 1;
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) {
             if (sscanf(argv[++i], "%dx%d", &S.w, &S.h) != 2 || S.w < 1 || S.h < 1 || S.w > 8192 || S.h > 8192) {
                 fprintf(stderr, "cube: --size WxH\n");
@@ -7921,11 +7922,9 @@ static int serve(int argc, char **argv) {
             }
         } else if (!strcmp(argv[i], "--project") && i + 1 < argc) set_root(S.project, argv[++i]);
         else if (!strcmp(argv[i], "--assets") && i + 1 < argc) set_root(S.vanilla, argv[++i]);
-        else { fprintf(stderr, "cube: serve: unknown option %s\n", argv[i]); return 2; }
+        else if (one_shot && strncmp(argv[i], "--", 2)) { *first_cmd = i; break; }
+        else { fprintf(stderr, "cube: %s: unknown option %s\n", one_shot ? "run" : "serve", argv[i]); return 2; }
     }
-#ifdef CUBE_NO_SDL
-    headless = 1;
-#endif
     S.cam = default_camera();
     S.grid = 1; S.shading = 1; S.bg = 0x3a3a3a; S.tint = 0x91bd59; S.speed = 1;
     S.playing = 1; S.tick_t0 = now_s();
@@ -7938,6 +7937,16 @@ static int serve(int argc, char **argv) {
     show.kind = SHOW_BLOCK;
     snprintf(show.id, sizeof show.id, "minecraft:grass_block");
     scene_rebuild();
+    return 0;
+}
+
+static int serve(int argc, char **argv) {
+    int headless = 0;
+    int rc0 = state_init(argc, argv, &headless, 0, NULL);
+    if (rc0) return rc0;
+#ifdef CUBE_NO_SDL
+    headless = 1;
+#endif
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -8079,6 +8088,65 @@ static int client(int argc, char **argv) {
     if (read_reply(fd, &rl, &rd, &pend)) { fprintf(stderr, "cube: server closed the connection\n"); return 1; }
     close(fd);
     return print_reply(&rl, &rd);
+}
+
+/* one dispatch in this process: the reply line to stdout (data after it), like batch */
+static int run_line(char *line, const char *payload, size_t plen, int quiet_ok) {
+    Reply r = {0};
+    sputn(&r.line, "", 0);
+    sputn(&r.data, "", 0);
+    dispatch(&r, line, payload, plen);
+    int bad = !strncmp(r.line.buf, "err", 3);
+    if (quiet_ok) { Str d = r.data; print_reply(&r.line, &d); }
+    else {
+        puts(r.line.buf);
+        if (r.data.len) fwrite(r.data.buf, 1, r.data.len, stdout);
+    }
+    fflush(stdout);
+    sfree(&r.line); sfree(&r.data);
+    return bad;
+}
+
+/* cube run [--project DIR] [--assets DIR] [--size WxH] [COMMAND ...]: no server, no socket. With a
+   command, runs it (stdin is its payload where it takes one) and prints like the client; without,
+   runs stdin lines like batch. For sandboxes and scripts that can't keep a server running. */
+static int run_local(int argc, char **argv) {
+    int headless = 1, first = argc;
+    int rc0 = state_init(argc, argv, &headless, 1, &first);
+    if (rc0) return rc0;
+    signal(SIGPIPE, SIG_IGN);
+    argc -= first; argv += first;
+    if (argc > 0) {
+        Str line = {0};
+        sputn(&line, "", 0);
+        int pay = needs_stdin(argc, argv);
+        if (pay && !strcmp(argv[argc - 1], "-")) argc--;
+        for (int i = 0; i < argc; i++) {
+            if (strpbrk(argv[i], " \t\r\n") || !*argv[i]) { fprintf(stderr, "cube: arguments may not be empty or contain whitespace\n"); return 2; }
+            sappend(&line, "%s%s", i ? " " : "", argv[i]);
+        }
+        Str payload = {0};
+        sputn(&payload, "", 0);
+        if (pay) {
+            char buf[65536];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) sputn(&payload, buf, n);
+        }
+        return run_line(line.buf, pay ? payload.buf : NULL, payload.len, 1);
+    }
+    char *ln = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    int rc = 0;
+    while (!S.quit && (n = getline(&ln, &cap, stdin)) > 0) {
+        while (n && (ln[n - 1] == '\n' || ln[n - 1] == '\r')) ln[--n] = 0;
+        char *p = ln;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '#') continue;
+        if (run_line(p, NULL, 0, 0)) rc = 1;
+    }
+    free(ln);
+    return rc;
 }
 
 static int batch(void) {
@@ -8334,6 +8402,9 @@ static void usage(FILE *f) {
         "  serve [--headless] [--size WxH] [--project DIR] [--assets DIR]\n"
         "  project [DIR] | assets [DIR]      show/set roots ($CUBE_PROJECT, $CUBE_ASSETS)\n"
         "  state | reload | ping | quit\n"
+        "  run [--project DIR] [--assets DIR] [--size WxH] [COMMAND ...]   no server: runs one command\n"
+        "      (stdin is its payload) or, without one, stdin lines like batch, in this process. For\n"
+        "      sandboxes and scripts: printf 'show block ns:x\\nrender v.png 800 600\\n' | cube run --project DIR\n"
         "\n"
         "View:\n"
         "  show                              what is shown (+ notes on missing things)\n"
@@ -8629,6 +8700,7 @@ int main(int argc, char **argv) {
     default_roots();
     if (!strcmp(argv[i], "serve")) return serve(argc - i - 1, argv + i + 1);
     if (!strcmp(argv[i], "batch")) return batch();
+    if (!strcmp(argv[i], "run")) return run_local(argc - i - 1, argv + i + 1);
     if (!strcmp(argv[i], "help")) { usage(stdout); return 0; }
     if (!strcmp(argv[i], "style")) { style_guide(); return 0; }
     if (!strcmp(argv[i], "brief")) { fputs(BRIEF_TEXT, stdout); return 0; }

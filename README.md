@@ -61,6 +61,11 @@ cube show block oak_stairs facing=east
 cube render /tmp/view.png 800 600
 ```
 
+Where a server can't stay up (a sandboxed shell, a build script), `cube run` does the same
+work in one process: `cube run --project DIR check` runs one command, and
+`cube run --project DIR < commands.txt` runs a file of them in order (show, light, camera,
+render ...), printing a reply per line like `cube batch`.
+
 - `cube -h`: the command reference.
 - `cube brief` ([BRIEF.md](BRIEF.md)): the standing brief for modelling work: quality
   bar, workflow and lessons. Agents read this first.
