@@ -238,6 +238,35 @@ static int ent_parse(EModel *m, const J *j) {
     return 0;
 }
 
+/* a vanilla dump with no texture (older dumps only guessed entity/NAME/...): the texture named
+   like the model one or two folders down, e.g. husk -> entity/zombie/husk, stray ->
+   entity/skeleton/stray; equipment/ is left out (trader_llama there is the decor layer) */
+static int ent_tex_scan(const char *dir, const char *rel, const char *file, int depth, char *best, size_t n) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' || (!depth && !strcmp(e->d_name, "equipment"))) continue;
+        char sub[PATH_MAX], srel[PATH_MAX], f[PATH_MAX];
+        snprintf(sub, sizeof sub, "%s/%s", dir, e->d_name);
+        snprintf(srel, sizeof srel, "%s/%s", rel, e->d_name);
+        struct stat st;
+        if (stat(sub, &st) || !S_ISDIR(st.st_mode)) continue;
+        snprintf(f, sizeof f, "%s/%s.png", sub, file);
+        if (!access(f, R_OK)) { if (!best[0] || strcmp(srel, best) < 0) snprintf(best, n, "%s", srel); }
+        else if (depth < 1) ent_tex_scan(sub, srel, file, depth + 1, best, n);
+    }
+    closedir(d);
+    return best[0] != 0;
+}
+
+static void ent_vanilla_tex(const char *name, char *tex, size_t n) {
+    if (strchr(name, '/')) return;
+    char dir[PATH_MAX], best[PATH_MAX] = "";
+    snprintf(dir, sizeof dir, "%s/assets/minecraft/textures/entity", S.vanilla);
+    if (ent_tex_scan(dir, "entity", name, 0, best, sizeof best)) snprintf(tex, n, "minecraft:%s/%s", best, name);
+}
+
 static int ent_load(const char *id, EModel *m, Stamps *watch) {
     memset(m, 0, sizeof *m);
     RId r;
@@ -254,6 +283,7 @@ static int ent_load(const char *id, EModel *m, Stamps *watch) {
     if (j->t != J_OBJ) { json_free(j); snprintf(m->err, sizeof m->err, "%s: not an object", m->file); return -1; }
     int rc = ent_parse(m, j);
     json_free(j);
+    if (!rc && m->src == 2 && !m->tex[0] && !strcmp(r.ns, "minecraft")) ent_vanilla_tex(r.path, m->tex, sizeof m->tex);
     return rc;
 }
 

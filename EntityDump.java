@@ -182,6 +182,15 @@ public class EntityDump {
             c.add("entity/" + parts[parts.length - 1] + "/" + parts[parts.length - 1]);
         }
         for (String s : c) if (Files.exists(root.resolve(s + ".png"))) return "minecraft:" + s;
+        /* named like the model one or two folders down (husk -> entity/zombie/husk); not equipment/,
+           where trader_llama is the decor layer */
+        try (var st = Files.walk(root.resolve("entity"), 3)) {
+            Optional<String> p = st.filter(x -> x.getFileName().toString().equals(m + ".png"))
+                .map(x -> root.relativize(x).toString().replace('\\', '/'))
+                .filter(x -> !x.startsWith("entity/equipment/") && x.split("/").length >= 3)
+                .sorted().findFirst();
+            if (p.isPresent()) return "minecraft:" + p.get().substring(0, p.get().length() - 4);
+        } catch (IOException e) { /* none */ }
         /* any texture under entity/MODEL/ */
         Path d = root.resolve("entity/" + m);
         if (Files.isDirectory(d)) {
