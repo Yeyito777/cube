@@ -5182,6 +5182,41 @@ static void collect_when(const J *w, PDom *d, int *nd) {
     }
 }
 
+/* does a multipart condition name property k anywhere (OR/AND included)? */
+static int when_names(const J *w, const char *k) {
+    if (!w || w->t != J_OBJ) return 0;
+    J *l = jget(w, "OR") ? jget(w, "OR") : jget(w, "AND");
+    if (l) {
+        for (int i = 0; l->t == J_ARR && i < l->n; i++) if (when_names(l->items[i], k)) return 1;
+        return 0;
+    }
+    return jget(w, k) != NULL;
+}
+
+/* an integer property's values beyond those its conditions name: the gaps between them, and one
+   below the lowest when a part draws without naming it (the state where only those parts show:
+   notices=0 under a board drawn for any count, composter level=0, pink_petals flower_amount=1).
+   Leaf litter names every count in every part, so no segment_amount=0 is made up. */
+static void pdom_int_fill(PDom *d, const J *mp) {
+    if (!d->nv) return;
+    int lo = 1 << 30, hi = -1;
+    for (int j = 0; j < d->nv; j++) {
+        const char *s = d->v[j];
+        if (!*s || strspn(s, "0123456789") != strlen(s) || strlen(s) > 4) return;
+        int v = atoi(s);
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    int unnamed = 0;
+    for (int i = 0; i < mp->n && !unnamed; i++) unnamed = !when_names(jget(mp->items[i], "when"), d->k);
+    if (unnamed && lo > 0) lo--;
+    if (hi - lo >= 32) return;
+    PDom t = *d;
+    t.nv = 0;
+    for (int v = lo; v <= hi; v++) snprintf(t.v[t.nv++], 64, "%d", v);
+    *d = t;
+}
+
 /* value of k in a variant key "a=b,c=d": 1 equal, 0 different, -1 absent */
 static int key_has(const char *key, const char *k, const char *v) {
     size_t kl = strlen(k);
@@ -5253,6 +5288,7 @@ static void render_states(Reply *r, char **a, int n) {
                 static const char *sides[] = {"north", "south", "east", "west", "up", "down", NULL};
                 for (int k = 0; sides[k]; k++) if (!strcmp(dom[i].k, sides[k])) { pdom_add(dom, &nd, dom[i].k, "none"); break; }
             }
+            pdom_int_fill(&dom[i], mp);
         }
     }
     /* which properties vary */
@@ -8421,7 +8457,9 @@ static void usage(FILE *f) {
         "         [--cols N] [--angle YAW,ELEV]   every blockstate configuration in one labelled\n"
         "      grid; the reply maps cell numbers to states and flags states that draw nothing.\n"
         "      Varies every property not fixed (max 256 states); --vary picks which, P=a|b sets\n"
-        "      the values (quote the |); multipart domains come from the conditions\n"
+        "      the values (quote the |); multipart domains come from the conditions (plus\n"
+        "      the other boolean, \"none\" sides, integer gaps, and one below the lowest\n"
+        "      integer when a part draws without naming it, like notices=0)\n"
         "  render ticks PATH [--from T --to T --step S] [--cell WxH] [--cols N]\n"
         "                                    the view at many ticks, labelled, in one sheet\n"
         "  render gif PATH [W H] [--from T --to T --step S]   the view as a looping GIF\n"
