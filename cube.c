@@ -7570,13 +7570,54 @@ static void reload_all(void) {
     scene_rebuild();
 }
 
+/* split a command line in place the way a shell would: blanks separate words, '...' is literal,
+   "..." and a backslash escape (\" \\ inside double quotes, any character outside), so batch
+   lines and scripts can quote --vary 'P=a|b'. -1 unterminated quote, -2 too many words. */
+static int shell_split(char *line, char **a, int max) {
+    char *rd = line, *w = line;
+    int n = 0;
+    for (;;) {
+        while (*rd == ' ' || *rd == '\t' || *rd == '\r') rd++;
+        if (!*rd) return n;
+        if (n == max) return -2;
+        a[n++] = w;
+        char q = 0;
+        for (; *rd; rd++) {
+            char c = *rd;
+            if (q == '\'') { if (c == '\'') q = 0; else *w++ = c; }
+            else if (q == '"') {
+                if (c == '"') q = 0;
+                else if (c == '\\' && (rd[1] == '"' || rd[1] == '\\')) *w++ = *++rd;
+                else *w++ = c;
+            } else if (c == ' ' || c == '\t' || c == '\r') break;
+            else if (c == '\'' || c == '"') q = c;
+            else if (c == '\\' && rd[1]) *w++ = *++rd;
+            else *w++ = c;
+        }
+        if (q) return -1;
+        int end = !*rd;
+        *w++ = 0;
+        if (end) return n;
+        rd++;
+    }
+}
+
+/* one argv word as shell_split reads it back: quoted when it holds a quote or a backslash */
+static void sappend_word(Str *s, const char *w) {
+    if (!strpbrk(w, "'\"\\")) { sappend(s, "%s", w); return; }
+    sappend(s, "'");
+    for (const char *p = w; *p; p++) {
+        if (*p == '\'') sappend(s, "'\\''");
+        else sappend(s, "%c", *p);
+    }
+    sappend(s, "'");
+}
+
 static void dispatch(Reply *r, char *line, const char *payload, size_t plen) {
     char *a[512];
-    int n = 0;
-    for (char *p = strtok(line, " \t\r"); p; p = strtok(NULL, " \t\r")) {
-        if (n == 512) ERR("too many arguments");
-        a[n++] = p;
-    }
+    int n = shell_split(line, a, 512);
+    if (n == -1) ERR("unterminated quote");
+    if (n == -2) ERR("too many arguments");
     if (!n) ERR("empty command");
     watch_poll();
     const char *c = a[0];
@@ -8104,7 +8145,8 @@ static int client(int argc, char **argv) {
         const char *arg = argv[i];
         char absb[PATH_MAX];
         if (is_path_arg(argc, argv, i)) { if (abs_arg(absb, sizeof absb, arg)) { perror("cube: getcwd"); return 1; } arg = absb; }
-        sappend(&line, "%s%s", i ? " " : "", arg);
+        if (i) sappend(&line, " ");
+        sappend_word(&line, arg);
     }
     Str payload = {0};
     if (pay) {
@@ -8159,7 +8201,8 @@ static int run_local(int argc, char **argv) {
         if (pay && !strcmp(argv[argc - 1], "-")) argc--;
         for (int i = 0; i < argc; i++) {
             if (strpbrk(argv[i], " \t\r\n") || !*argv[i]) { fprintf(stderr, "cube: arguments may not be empty or contain whitespace\n"); return 2; }
-            sappend(&line, "%s%s", i ? " " : "", argv[i]);
+            if (i) sappend(&line, " ");
+            sappend_word(&line, argv[i]);
         }
         Str payload = {0};
         sputn(&payload, "", 0);
@@ -8636,7 +8679,8 @@ static void usage(FILE *f) {
         "      inner/outer/... models from the vanilla ones with our textures (and its item, so\n"
         "      --like oak_fence gets the fence's inventory model). --item is required: the\n"
         "      block model, a flat 16x16 sprite (default NS:item/BLOCK), or no item.\n"
-        "  batch                             stdin lines are commands; one reply each\n"
+        "  batch                             stdin lines are commands; one reply each (quoted\n"
+        "                                    like a shell: 'P=a|b' or \"P=a|b\")\n"
         "  brief                             the standing brief for modelling work (no server needed)\n"
         "  style                             the vanilla texture style guide (no server needed)\n"
         "\n"
